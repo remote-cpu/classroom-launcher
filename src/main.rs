@@ -18,7 +18,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "Publish an app by its official link. Open a local project in your configured Codex profile, or return to an OpenCode workspace.";
+pub const CHANGELOG: &str = "Windows opens with Google sign-in. Browse the TTA Store, search your Library and see what Classroom is doing while it checks your account.";
 
 fn main() {
     #[cfg(target_os = "windows")]

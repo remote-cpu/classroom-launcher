@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub fn png(id: &str) -> Option<&'static [u8]> {
     match id {
         "arduino" => Some(include_bytes!("../assets/apps/arduino.png")),

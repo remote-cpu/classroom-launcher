@@ -1,6 +1,7 @@
 """Assemble and verify portable Classroom release archives from native binaries."""
 
 import argparse
+import hashlib
 import platform
 import plistlib
 import re
@@ -25,6 +26,13 @@ API_SET = re.compile(r"(?:api|ext)-ms-win-[a-z0-9-]+-l[0-9]+-[0-9]+-[0-9]+\.dll"
 APP = Path("TTA Classroom.app")
 MAC_BINARY = APP / "Contents/MacOS/tta-classroom"
 WINDOWS_BINARY = "TTA Classroom.exe"
+WEBVIEW_LOADER = "WebView2Loader.dll"
+# Microsoft.Web.WebView2 1.0.3800.47 NuGet build/native files, byte-identical
+# to those in Cargo's locked webview2-com-sys 0.39.1 package.
+WEBVIEW_LOADER_SHA256 = {
+    "x64": "86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5",
+    "arm64": "a0de1844933a10c898f833771a85f0ab9a0e3c745d4715f63d2d9730f9416025",
+}
 
 
 def run(*args, **kwargs):
@@ -49,8 +57,10 @@ def archive_name(out, label, version):
     return path
 
 
-def verify_pe(path, arch):
-    """Read both regular and delay imports from an x64 or ARM64 GUI PE."""
+def verify_pe(path, arch, *, dll=False, needs_loader=False):
+    """Check architecture and all regular and delay imports."""
+    if dll and needs_loader:
+        raise ValueError("The loader cannot depend on itself")
     data = path.read_bytes()
 
     def word(fmt, offset):
@@ -64,9 +74,11 @@ def verify_pe(path, arch):
     optional = header + 24
     optional_size = word("H", header + 20)
     characteristics = word("H", header + 22)
-    if (optional_size < 112 or word("H", optional) != 0x20B or word("H", optional + 68) != 2
-            or not characteristics & 2 or characteristics & 0x2000):
-        raise ValueError("Expected a native 64-bit Windows GUI executable")
+    if (optional_size < 112 or word("H", optional) != 0x20B
+            or not characteristics & 2 or bool(characteristics & 0x2000) != dll):
+        raise ValueError("Unexpected Windows PE executable type")
+    if not dll and word("H", optional + 68) != 2:
+        raise ValueError("Expected a native Windows GUI executable")
     directories = min(word("I", optional + 108), (optional_size - 112) // 8)
     if directories < 2:
         raise ValueError("PE is missing its import directory")
@@ -80,6 +92,31 @@ def verify_pe(path, arch):
             if 0 <= delta and delta + size <= length and start + length <= len(data):
                 return start + delta, start + length
         raise ValueError(f"Unbacked PE address: {rva:#x}")
+
+    if not dll:
+        if directories < 3:
+            raise ValueError("PE is missing its resource directory")
+        rva, size = struct.unpack_from("<II", data, optional + 112 + 2 * 8)
+        resource, _ = map_rva(rva, size)
+        if size < 16:
+            raise ValueError("PE resource directory is empty")
+
+        def resource_child(relative, identifier):
+            if relative > size - 16:
+                raise ValueError("Invalid PE resource directory")
+            base = resource + relative
+            count = word("H", base + 12) + word("H", base + 14)
+            if count > (size - relative - 16) // 8:
+                raise ValueError("Truncated PE resource directory")
+            for index in range(count):
+                name, child = struct.unpack_from("<II", data, base + 16 + 8 * index)
+                if name == identifier and child & 0x80000000:
+                    return child & 0x7FFFFFFF
+            raise ValueError(f"Missing PE icon resource directory entry {identifier}")
+
+        group = resource_child(0, 14)  # RT_GROUP_ICON
+        resource_child(group, 101)
+        resource_child(0, 3)  # RT_ICON
 
     names = set()
     for directory, descriptor_size, name_offset in [(1, 20, 12), (13, 32, 4)]:
@@ -100,14 +137,26 @@ def verify_pe(path, arch):
         else:
             raise ValueError("Unterminated PE imports")
 
-    if not names or "user32.dll" not in names:
-        raise ValueError("Missing Windows native GUI imports")
-    unsupported = sorted(name for name in names
+    if not names or (not dll and "user32.dll" not in names):
+        raise ValueError("Missing expected Windows imports")
+    actual_loader = WEBVIEW_LOADER.lower() in names
+    if actual_loader != needs_loader:
+        raise ValueError("PE loader import and supplied package files disagree")
+    allowed_loader = {WEBVIEW_LOADER.lower()} if needs_loader else set()
+    unsupported = sorted(name for name in names - allowed_loader
                          if not API_SET.fullmatch(name)
                          and not (name.endswith(".dll") and name[:-4] in WINDOWS_DLLS))
     if unsupported:
         raise ValueError(f"Unexpected non-system DLL imports: {', '.join(unsupported)}")
-    print(f"Verified {arch} GUI PE imports (including delay imports): {', '.join(sorted(names))}")
+    print(f"Verified {arch} {path.name} imports (including delay imports): {', '.join(sorted(names))}")
+
+
+def verify_webview_loader(path, arch):
+    with path.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    if digest != WEBVIEW_LOADER_SHA256[arch]:
+        raise ValueError(f"Unexpected Microsoft loader hash for {arch}")
+    verify_pe(path, arch, dll=True)
 
 
 def verify_mac(path):
@@ -136,15 +185,17 @@ def verify_zip(path):
 
 
 def package_windows(args, version):
-    verify_pe(args.binary, args.arch)
+    verify_pe(args.binary, args.arch, needs_loader=bool(args.webview_loader))
+    if args.webview_loader:
+        verify_webview_loader(args.webview_loader, args.arch)
     destination = archive_name(args.out, f"windows-{args.arch}", version)
     with tempfile.TemporaryDirectory() as work:
         folder = Path(work) / "payload"
         folder.mkdir()
         shutil.copyfile(args.binary, folder / WINDOWS_BINARY)
-        copy_notes(folder)
-        for guide in ("Windows-Acceptance.md", "Windows-Smoke.ps1"):
-            shutil.copyfile(ROOT / "ci" / guide, folder / guide)
+        if args.webview_loader:
+            shutil.copyfile(args.webview_loader, folder / WEBVIEW_LOADER)
+        shutil.copyfile(ROOT / "THIRD-PARTY-NOTICES.txt", folder / "THIRD-PARTY-NOTICES.txt")
         archive = Path(work) / destination.name
         with ZipFile(archive, "x", compression=ZIP_DEFLATED) as zipped:
             for path in sorted(folder.iterdir()):
@@ -153,7 +204,9 @@ def package_windows(args, version):
         extracted = Path(work) / "reopen"
         with ZipFile(archive) as zipped:
             zipped.extractall(extracted)
-        verify_pe(extracted / WINDOWS_BINARY, args.arch)
+        verify_pe(extracted / WINDOWS_BINARY, args.arch, needs_loader=bool(args.webview_loader))
+        if args.webview_loader:
+            verify_webview_loader(extracted / WEBVIEW_LOADER, args.arch)
         if args.smoke:
             if platform.system() != "Windows":
                 raise ValueError("Windows smoke requires Windows")
@@ -161,7 +214,8 @@ def package_windows(args, version):
             if host not in {"x64": {"amd64", "x86_64"}, "arm64": {"arm64", "aarch64"}}[args.arch]:
                 raise ValueError(f"Windows smoke requires a native {args.arch} runner, found {host}")
             run(extracted / WINDOWS_BINARY, "--smoke-hidden")
-            print("Extracted Windows native window smoke passed without account or network access")
+            run(extracted / WINDOWS_BINARY, "--smoke-native-fallback")
+            print("Extracted Windows WebView2 and native fallback smoke passed without account access")
         shutil.copyfile(archive, destination)
 
 
@@ -233,6 +287,7 @@ def main():
     windows = commands.add_parser("windows")
     windows.add_argument("--binary", type=Path, required=True)
     windows.add_argument("--arch", choices=PE_MACHINES, required=True)
+    windows.add_argument("--webview-loader", type=Path, help="Pinned loader DLL for non-MSVC builds only")
     macos = commands.add_parser("macos")
     macos.add_argument("--x64", type=Path, required=True)
     macos.add_argument("--arm64", type=Path, required=True)
@@ -248,6 +303,8 @@ def main():
     if args.command == "check-macos":
         verify_mac_archive(args.archive.resolve(strict=True), smoke=args.smoke)
         return
+    if args.command == "windows" and args.webview_loader:
+        args.webview_loader = args.webview_loader.resolve(strict=True)
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     for name in ("binary", "x64", "arm64"):

@@ -10,6 +10,8 @@ pub enum Access {
     SharedDevice,
     NoGrant,
     NoWindowsProfile,
+    NoWindowsGrant,
+    WindowsReady,
 }
 
 impl Access {
@@ -19,7 +21,9 @@ impl Access {
             Self::SignedOut => "Sign in to check your coding access.",
             Self::SharedDevice => "The scoped Codex profile is available only on a remembered private device.",
             Self::NoGrant => "Classroom Desktop has no scoped Codex profile for this account on this Mac. OpenCode remains available.",
-            Self::NoWindowsProfile => "Classroom Desktop has no scoped Codex profile for this Windows device. Use OpenCode for approved projects.",
+            Self::NoWindowsProfile => "A verified stock Codex CLI has not been set up for this Windows account. OpenCode remains available.",
+            Self::NoWindowsGrant => "This Windows Codex CLI route requires a verified enrolled staff account. OpenCode remains available.",
+            Self::WindowsReady => "Open stock Codex CLI with a local project, subject to Classroom Claude availability.",
         }
     }
 }
@@ -57,8 +61,11 @@ fn account_access(role: Role, seat: &str, remembered: bool, windows: bool, bindi
     Access::Ready
 }
 
+#[cfg(any(windows, test))]
+mod windows;
+
 #[cfg(windows)]
-pub fn device_access(device: Option<&NativeDevice>) -> Access { access(device, true, None) }
+pub use windows::{device_access, windows_launch};
 
 #[cfg(target_os = "macos")]
 pub use mac::{device_access, Launch, Profile};

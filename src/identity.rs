@@ -80,27 +80,7 @@ impl NativeDevice {
         data: Option<Value>,
         idempotency: Option<&str>,
     ) -> Result<Value, ApiError> {
-        let token = {
-            let mut active = self.authorization.lock().map_err(|_| ApiError::local("Sign in again."))?;
-            if !self.active() { return Err(ApiError::local("Sign in again.")); }
-            let auth = active.as_mut().ok_or_else(|| ApiError::local("Sign in again."))?;
-            let _reservation = if self.remember { Some(reservation()?) } else { None };
-            let refresh = if self.remember {
-                device::read(self.role).map_err(ApiError::local)?.ok_or_else(|| ApiError::local("This remembered approval was removed."))?
-            } else {
-                auth.refresh.clone()
-            };
-            if refresh != auth.refresh || Instant::now() + Duration::from_secs(60) >= auth.deadline {
-                let updated = rotate(self.role, &refresh)?;
-                checked_rotation(&self.seat, &auth.device, &updated, |refresh| {
-                    if self.remember { remember_or_revoke(self.role, refresh)?; }
-                    Ok(())
-                })?;
-                *auth = updated.auth;
-            }
-            if !self.active() { return Err(ApiError::local("Sign in again.")); }
-            auth.api.clone()
-        };
+        let token = self.current_api_token()?;
 
         if !matches!(operation, "projects" | "inference" | "action" | "usage" | "profile") {
             return Err(ApiError::local("This Classroom request is unsupported."));
@@ -109,6 +89,40 @@ impl NativeDevice {
             &format!("{}project-api/{operation}", self.role.prefix()),
             data, Some(&token), idempotency, if operation == "profile" { 32_768 } else { 1_048_576 },
         )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn stock_codex_exchange(&self, data: Value) -> Result<Value, ApiError> {
+        if self.role != Role::Staff || !self.remembered() || !self.active() {
+            return Err(ApiError::local("Use an enrolled staff account on a private device."));
+        }
+        let token = self.current_api_token()?;
+        if !self.active() { return Err(ApiError::local("Sign in again.")); }
+        let approval = portal("/ct183/claude-codex/v1/session/exchange", Some(data), Some(&token), None, 2048)?;
+        if !self.active() { return Err(ApiError::local("Sign in again.")); }
+        Ok(approval)
+    }
+
+    fn current_api_token(&self) -> Result<String, ApiError> {
+        let mut active = self.authorization.lock().map_err(|_| ApiError::local("Sign in again."))?;
+        if !self.active() { return Err(ApiError::local("Sign in again.")); }
+        let auth = active.as_mut().ok_or_else(|| ApiError::local("Sign in again."))?;
+        let _reservation = if self.remember { Some(reservation()?) } else { None };
+        let refresh = if self.remember {
+            device::read(self.role).map_err(ApiError::local)?.ok_or_else(|| ApiError::local("This remembered approval was removed."))?
+        } else {
+            auth.refresh.clone()
+        };
+        if refresh != auth.refresh || Instant::now() + Duration::from_secs(60) >= auth.deadline {
+            let updated = rotate(self.role, &refresh)?;
+            checked_rotation(&self.seat, &auth.device, &updated, |refresh| {
+                if self.remember { remember_or_revoke(self.role, refresh)?; }
+                Ok(())
+            })?;
+            *auth = updated.auth;
+        }
+        if !self.active() { return Err(ApiError::local("Sign in again.")); }
+        Ok(auth.api.clone())
     }
 
     fn finish_request(&self, response: Result<Value, ApiError>) -> Result<Value, ApiError> {

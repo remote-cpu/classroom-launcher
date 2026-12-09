@@ -16,16 +16,21 @@ try {
     } until ($app.MainWindowHandle -ne [IntPtr]::Zero -or [DateTime]::UtcNow -ge $until)
     if ($app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'The native Classroom window did not open.' }
     $window = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
-    $names = $window.FindAll([Windows.Automation.TreeScope]::Descendants,
-                             [Windows.Automation.Condition]::TrueCondition) |
-        Where-Object { -not $_.Current.IsOffscreen } | ForEach-Object { $_.Current.Name }
-    foreach ($text in @('Continue with Google','What’s new','Refresh library','Search apps','TTA Store','Library')) {
+    # The top-level HWND appears before WebView2 publishes its accessibility tree.
+    do {
+        $names = @($window.FindAll([Windows.Automation.TreeScope]::Descendants,
+                                  [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { -not $_.Current.IsOffscreen } | ForEach-Object { ([string]$_.Current.Name).Trim() })
+        if ($names -contains 'Continue with Google' -and $names -contains 'What’s new') { break }
+        Start-Sleep -Milliseconds 200
+    } until ([DateTime]::UtcNow -ge $until -or $app.HasExited)
+    foreach ($text in @('Continue with Google','What’s new')) {
         if ($names -notcontains $text) { throw "Expected native window control was missing: $text" }
     }
-    if ($names -contains 'Remember on this private PC' -or $names -contains 'Sign out / switch') {
-        throw 'The unsigned-in shared-PC window exposed private or active-account controls.'
+    foreach ($control in @('Remember on this private PC','Sign out / switch','Search apps','TTA Store','Choose folder')) {
+        if ($names -contains $control) { throw "Signed-out shared mode exposed an account control: $control" }
     }
-    Write-Output 'Native startup, library controls and shared-PC sign-in passed.'
+    Write-Output 'Native startup and signed-out shared-PC controls passed.'
 } finally {
     $until = [DateTime]::UtcNow.AddSeconds(15)
     while (-not $app.HasExited -and [DateTime]::UtcNow -lt $until) {

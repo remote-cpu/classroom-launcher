@@ -5,7 +5,7 @@ use crate::{
     personal_library::LibraryState,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     ffi::{c_void, OsString},
     mem::{size_of, zeroed},
@@ -19,12 +19,16 @@ use std::{
     thread,
 };
 
+#[path = "windows_web.rs"]
+mod web;
+
 type Handle = *mut c_void;
 type ResultText = Result<(), String>;
 type Session = Arc<NativeDevice>;
 
 const WM_CREATE: u32 = 1;
 const WM_DESTROY: u32 = 2;
+const WM_SIZE: u32 = 5;
 const WM_PAINT: u32 = 0x0f;
 const WM_CLOSE: u32 = 0x10;
 const WM_COMMAND: u32 = 0x111;
@@ -169,6 +173,9 @@ extern "system" {
     fn DestroyWindow(hwnd: Handle) -> i32;
     fn PostQuitMessage(code: i32);
     fn GetDlgItem(hwnd: Handle, id: i32) -> Handle;
+    fn GetWindow(hwnd: Handle, command: u32) -> Handle;
+    fn SetParent(child: Handle, new_parent: Handle) -> Handle;
+    fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
     fn GetWindowLongW(hwnd: Handle, index: i32) -> i32;
     fn IsWindowEnabled(hwnd: Handle) -> i32;
     fn GetWindowTextW(hwnd: Handle, text: *mut u16, max: i32) -> i32;
@@ -228,7 +235,12 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 fn ctrl(hwnd: Handle, id: u16) -> Handle {
-    unsafe { GetDlgItem(hwnd, id as i32) }
+    unsafe { GetDlgItem(BACKING.with(Cell::get).unwrap_or(hwnd), id as i32) }
+}
+fn control_text(hwnd: Handle, id: u16) -> String {
+    let mut value = [0; 4096];
+    let len = unsafe { GetWindowTextW(ctrl(hwnd, id), value.as_mut_ptr(), value.len() as i32) };
+    String::from_utf16_lossy(&value[..len as usize])
 }
 fn label(hwnd: Handle, id: u16, text: &str) {
     unsafe {
@@ -323,7 +335,8 @@ enum Event {
     SignedIn(Result<Option<(NativeDevice, LibraryState, Vec<Project>)>, String>),
     SignedOut(ResultText),
     AppReady(Session, Result<(Listing, AppStatus, Vec<Project>, AppAction), String>),
-    ModelOptions(String, Result<Vec<String>, String>),
+    ModelOptions(u64, String, Result<Vec<String>, String>),
+    CodexFinished(ResultText),
     SetupPhase(Session, &'static str),
     SetupDone(Session, Listing, Result<InstallResult<AppStatus>, String>),
     StagePlan(Result<(String, PathBuf, coding::StagePlan), String>),
@@ -352,6 +365,12 @@ struct Window {
     page: usize,
     projects: Vec<Project>,
     model_project: Option<String>,
+    model_request: u64,
+    loading_models: bool,
+    codex_open: bool,
+    web: Option<web::View>,
+    web_ready: bool,
+    smoke_complete: bool,
     hosted_models: Vec<String>,
     folder: Option<(String, PathBuf)>,
     device: Option<Session>,
@@ -361,7 +380,10 @@ struct Window {
     tab: LibraryTab,
     installing: Option<String>,
 }
-thread_local! { static GUI: RefCell<Option<Window>> = const { RefCell::new(None) }; }
+thread_local! {
+    static GUI: RefCell<Option<Window>> = const { RefCell::new(None) };
+    static BACKING: Cell<Option<Handle>> = const { Cell::new(None) };
+}
 
 impl Window {
     fn new(shared_only: bool, smoke: bool) -> Self {
@@ -382,6 +404,12 @@ impl Window {
             page: 0,
             projects: Vec::new(),
             model_project: None,
+            model_request: 0,
+            loading_models: false,
+            codex_open: false,
+            web: None,
+            web_ready: false,
+            smoke_complete: false,
             hosted_models: Vec::new(),
             folder: None,
             device: None,
@@ -438,6 +466,8 @@ impl Window {
         self.profile = None;
         self.page = 0;
         if self.device.is_some() { self.entries.clear(); }
+        self.model_request += 1;
+        self.loading_models = false;
     }
     fn current_app(&self, slot: usize) -> Option<(Listing, AppStatus)> {
         self.visible_entries().nth(self.page * 6 + slot).cloned()
@@ -453,7 +483,7 @@ impl Window {
         show(hwnd, ID_REMEMBER, !signed && !self.shared_only);
         show(hwnd, ID_SHARED, !signed && !self.shared_only);
         enable(hwnd, ID_SHARED, !self.busy);
-        enable(hwnd, ID_SIGN_IN, !self.busy && !self.editor_open);
+        enable(hwnd, ID_SIGN_IN, !self.busy && !self.editor_open && !self.codex_open);
         enable(hwnd, ID_SIGN_OUT, !self.busy);
         enable(hwnd, ID_REMEMBER, !self.busy);
         enable(hwnd, ID_FOLDER, !self.busy);
@@ -476,10 +506,10 @@ impl Window {
         enable(
             hwnd,
             ID_MODEL,
-            !self.busy && !self.hosted_models.is_empty() && self.verified,
+            !self.busy && !self.loading_models && !self.hosted_models.is_empty() && self.verified,
         );
         enable(hwnd, ID_WORKSPACE, !self.busy && self.verified);
-        enable(hwnd, ID_CODEX_ACCESS, !self.busy);
+        enable(hwnd, ID_CODEX_ACCESS, !self.busy && !self.codex_open && self.verified);
         show(hwnd, ID_CODEX_ACCESS, signed);
         enable(hwnd, ID_CODING, !self.busy && !self.editor_open && self.verified && self.approved
             && self.entries.iter().any(|(app, _)| app.id == "opencode"));
@@ -640,6 +670,8 @@ impl Window {
     }
     fn load_models(&mut self, hwnd: Handle) {
         let Some(project) = self.selected_project(hwnd) else {
+            self.model_request += 1;
+            self.loading_models = false;
             self.set_models(hwnd, vec![]);
             return;
         };
@@ -648,7 +680,9 @@ impl Window {
         };
         self.model_project = Some(project.id.clone());
         self.set_models(hwnd, vec![]);
-        self.busy = true;
+        self.loading_models = true;
+        self.model_request += 1;
+        let request = self.model_request;
         self.status(
             hwnd,
             "Checking the approved coding models for this workspace…",
@@ -657,7 +691,7 @@ impl Window {
         let tx = self.sender.clone();
         thread::spawn(move || {
             let result = coding::hosted_models(&device, &project.id);
-            let _ = tx.send(Event::ModelOptions(project.id, result));
+            let _ = tx.send(Event::ModelOptions(request, project.id, result));
         });
     }
     fn open_workspace(&mut self, hwnd: Handle) {
@@ -709,7 +743,7 @@ impl Window {
         });
     }
     fn sign_in(&mut self, hwnd: Handle, restore: bool) {
-        if self.busy || self.editor_open || self.device.is_some() {
+        if self.busy || self.editor_open || self.codex_open || self.device.is_some() {
             return;
         }
         let remember =
@@ -775,7 +809,7 @@ impl Window {
     }
     fn start_action(&mut self, hwnd: Handle, app: Listing, action: AppAction) {
         if matches!(action, AppAction::Open | AppAction::Coding) && library::app_icon_key(&app) == "codex" {
-            self.status(hwnd, crate::stock_codex::device_access(self.device.as_deref()).message());
+            self.open_codex(hwnd);
             return;
         }
         let Some(device) = self
@@ -858,7 +892,7 @@ Publisher
 {}", app.description, app.publisher_url), 0x40);
     }
     fn open(&mut self, hwnd: Handle, app: Listing, path: Option<PathBuf>, coding: bool) {
-        if coding && self.editor_open {
+        if coding && (self.editor_open || self.codex_open) {
             self.status(hwnd, "Return to the current OpenCode window, or close it to open another.");
             return;
         }
@@ -1008,14 +1042,183 @@ Publisher
             let _ = tx.send(Event::Staged(result));
         });
     }
+    fn open_codex(&mut self, hwnd: Handle) {
+        let access = crate::stock_codex::device_access(self.device.as_deref());
+        if access != crate::stock_codex::Access::WindowsReady {
+            self.status(hwnd, access.message());
+            return;
+        }
+        if self.codex_open || self.editor_open {
+            self.status(hwnd, "Close the open coding app before opening another.");
+            return;
+        }
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
+        let Some(project) = self.selected_project(hwnd) else {
+            self.status(hwnd, "Choose an approved workspace first.");
+            return;
+        };
+        let Some(folder) = self.folder_for(&project.id)
+            .or_else(|| coding::remembered_folder(&device, &project.id).ok().flatten()) else {
+            self.status(hwnd, "Choose the local folder for this workspace first.");
+            return;
+        };
+        if ask(hwnd, "Open stock Codex CLI",
+            "Open Codex CLI in this local folder and allow the Classroom gateway to send prompts and selected tool outputs to hosted Claude? Your files stay local unless you explicitly stage them.", 0x124) != 6 {
+            return;
+        }
+        self.codex_open = true;
+        self.status(hwnd, "Checking the scoped Codex CLI session and Classroom gateway…");
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let result = crate::stock_codex::windows_launch(&device, &project.id, &folder);
+            let _ = tx.send(Event::CodexFinished(result));
+        });
+    }
+
+    fn web_render(&self, hwnd: Handle) {
+        let Some(web) = &self.web else { return; };
+        let signed = self.device.as_ref().is_some_and(|device| device.active());
+        let approved = signed && self.approved && self.verified;
+        let can_apps = approved && !self.busy;
+        let selected = self.selected_project(hwnd);
+        let controls = [
+            ("sign-in", ID_SIGN_IN), ("sign-out", ID_SIGN_OUT), ("refresh", ID_REFRESH),
+            ("folder", ID_FOLDER), ("stage", ID_STAGE), ("workspace", ID_WORKSPACE),
+            ("opencode", ID_CODING), ("codex", ID_CODEX_ACCESS),
+        ].into_iter().map(|(action, id)| {
+            let enabled = unsafe { IsWindowEnabled(ctrl(hwnd, id)) != 0 };
+            let allowed = match action {
+                "sign-in" => enabled && self.device.is_none(),
+                "sign-out" | "refresh" => enabled && self.device.is_some(),
+                "folder" | "opencode" | "codex" => enabled && approved && selected.is_some()
+                    && (!(action == "opencode" || action == "codex") || !(self.editor_open || self.codex_open)),
+                _ => enabled && approved,
+            };
+            (action, allowed)
+        }).chain([("changelog", true)]).collect::<std::collections::BTreeMap<_, _>>();
+        let apps = if approved {
+            self.entries.iter().map(|(app, status)| {
+                let key = library::app_icon_key(app);
+                serde_json::json!({
+                    "id": app.id, "name": app.title, "description": app.description,
+                    "icon": crate::app_icons::png(key).map(|_| key), "member": self.is_member(app),
+                    "installed": status.path.is_some(), "version": status.installed_version,
+                    "latest": status.latest_version, "update": status.update_available,
+                })
+            }).collect::<Vec<_>>()
+        } else { Vec::new() };
+        let projects = if approved { self.projects.iter().map(|project| &project.id).collect::<Vec<_>>() }
+            else { Vec::new() };
+        let models = if approved { ["Private local Qwen"].into_iter()
+            .chain(self.hosted_models.iter().map(String::as_str)).collect::<Vec<_>>() }
+            else { Vec::new() };
+        let model_index = unsafe { SendMessageW(ctrl(hwnd, ID_MODEL), 0x0147, 0, 0) };
+        let selected_model = usize::try_from(model_index).ok().and_then(|index| models.get(index));
+        let state = serde_json::json!({
+            "version": crate::VERSION, "signedIn": self.device.is_some(), "sharedOnly": self.shared_only,
+            "status": control_text(hwnd, 1004), "account": if signed { control_text(hwnd, 1000) } else { "Signed out".into() },
+            "folder": if approved { control_text(hwnd, 1003) } else { String::new() },
+            "apps": apps, "controls": controls, "canApps": can_apps, "installing": self.installing,
+            "projects": projects, "selectedProject": if approved { selected.map(|project| project.id) } else { None },
+            "models": models, "selectedModel": selected_model, "canSelectProject": can_apps,
+            "canSelectModel": can_apps && !self.loading_models && !self.hosted_models.is_empty(),
+        });
+        web.render(&state);
+    }
+
+    fn web_progress(&mut self, hwnd: Handle) {
+        let Some(web) = &self.web else { return; };
+        for command in web.take_commands() {
+            use web::Command::*;
+            match command {
+                Ready => {
+                    self.web_ready = true;
+                    if let Some(web) = &self.web { web.invalidate(); }
+                    if self.smoke {
+                        self.web_render(hwnd);
+                        if let Some(web) = &self.web { web.smoke_click(); }
+                    }
+                }
+                SignIn(false) if self.smoke => self.smoke_complete = true,
+                _ if self.smoke => {}
+                Changelog => { ask(hwnd, &format!("TTA Classroom {}", crate::VERSION), crate::CHANGELOG, 0x40); }
+                _ if self.busy => {}
+                SignIn(remember) => {
+                    unsafe { SendMessageW(ctrl(hwnd, ID_REMEMBER), 0xf1, remember as usize, 0); }
+                    self.sign_in(hwnd, false);
+                }
+                SignOut => self.sign_out(hwnd),
+                Refresh if self.installing.is_none() && self.device.is_some() => self.load_catalogue(hwnd),
+                _ if !self.verified || !self.approved || !self.device.as_ref().is_some_and(|device| device.active()) => {}
+                Project(id) => {
+                    let position = if id.is_empty() {
+                        Some(usize::MAX) // CB_SETCURSEL -1 deselects the workspace.
+                    } else {
+                        self.projects.iter().position(|project| project.id == id)
+                    };
+                    if let Some(index) = position {
+                        unsafe { SendMessageW(ctrl(hwnd, ID_COMBO), 0x014e, index, 0); }
+                        self.show_folder(hwnd);
+                        self.load_models(hwnd);
+                    }
+                }
+                Model(alias) if !self.loading_models => {
+                    let index = if alias == "Private local Qwen" {
+                        Some(0)
+                    } else {
+                        self.hosted_models.iter().position(|model| *model == alias).map(|index| index + 1)
+                    };
+                    if let Some(index) = index { unsafe { SendMessageW(ctrl(hwnd, ID_MODEL), 0x014e, index, 0); } }
+                }
+                Folder => self.choose_folder(hwnd),
+                Stage => self.review_stage(hwnd),
+                Workspace => self.open_workspace(hwnd),
+                Codex => self.open_codex(hwnd),
+                Opencode if !self.editor_open && !self.codex_open && self.selected_project(hwnd).is_some() => {
+                    if let Some((app, _)) = self.entries.iter().find(|(app, _)| app.id == "opencode").cloned() {
+                        self.start_action(hwnd, app, AppAction::Coding);
+                    }
+                }
+                App(request) => {
+                    let Some((app, status)) = self.entries.iter().find(|(app, _)| app.id == request.id).cloned() else { continue; };
+                    use web::StoreAction::*;
+                    let action = match request.action {
+                        Open if self.is_member(&app) && status.path.is_some() => AppAction::Open,
+                        Add if !self.is_member(&app) || status.path.is_none() => AppAction::Add,
+                        Install if status.path.is_none() && self.installing.is_none() => AppAction::Install,
+                        Update if status.update_available => AppAction::Update,
+                        _ => continue,
+                    };
+                    if self.installing.as_deref() != Some(&app.id) { self.start_action(hwnd, app, action); }
+                }
+                _ => {}
+            }
+        }
+        self.web_render(hwnd);
+    }
+
+    fn choose_folder(&mut self, hwnd: Handle) {
+        let Some(project) = self.selected_project(hwnd) else {
+            self.status(hwnd, "Choose an approved coding workspace first.");
+            return;
+        };
+        if let Some(folder) = pick_folder(hwnd) {
+            self.folder = Some((project.id, folder));
+            self.show_folder(hwnd);
+            self.status(hwnd, "Local folder selected. Uploads require a separate explicit action.");
+            self.redraw(hwnd);
+        }
+    }
+
     fn progress(&mut self, hwnd: Handle) {
         while let Ok(event) = self.receiver.try_recv() {
             match &event {
                 Event::Catalogue(device, _) if !self.current_device(device.as_ref()) => continue,
                 Event::AppReady(device, _) if !self.current_device(Some(device)) => continue,
+                Event::ModelOptions(request, _, _) if *request != self.model_request => continue,
                 _ => {}
             }
-            if !matches!(&event, Event::Finished(_, true) | Event::SetupPhase(..) | Event::SetupDone(..) | Event::ModelOptions(..)) {
+            if !matches!(&event, Event::Finished(_, true) | Event::SetupPhase(..) | Event::SetupDone(..) | Event::ModelOptions(..) | Event::CodexFinished(..)) {
                 self.busy = false;
             }
             match event {
@@ -1075,6 +1278,8 @@ Publisher
                     label(hwnd, 1003, "No local coding folder selected");
                     self.project_options(hwnd, Vec::new());
                     self.model_project = None;
+                    self.model_request += 1;
+                    self.loading_models = false;
                     self.set_models(hwnd, Vec::new());
                     unsafe {
                         SendMessageW(ctrl(hwnd, ID_REMEMBER), 0xf1, 0, 0);
@@ -1113,7 +1318,17 @@ Publisher
                         AppAction::Update => self.status(hwnd, "A newer version could not be verified. Use Open for your installed app."),
                     }
                 }
-                Event::ModelOptions(id, result) => {
+                Event::CodexFinished(result) => {
+                    self.codex_open = false;
+                    if !self.busy {
+                        match result {
+                            Ok(()) => self.status(hwnd, "Codex closed. Your project is still in its local folder."),
+                            Err(error) => self.status(hwnd, &error),
+                        }
+                    }
+                }
+                Event::ModelOptions(_, id, result) => {
+                    self.loading_models = false;
                     if self.model_project.as_deref() == Some(id.as_str()) {
                         match result {
                             Ok(aliases)=>{
@@ -1386,7 +1601,7 @@ fn populate(hwnd: Handle) {
     child(hwnd, "STATIC", "Search apps", 1008, 259, 246, 88, 24, 0);
     child(hwnd, "EDIT", "", ID_SEARCH, 350, 243, 329, 29, WS_TABSTOP | 0x00800000 | 0x80);
     child(hwnd, "STATIC", "", 1009, 24, 283, 450, 25, 0);
-    child(hwnd, "BUTTON", "Codex access", ID_CODEX_ACCESS, 695, 275, 179, 28, WS_TABSTOP);
+    child(hwnd, "BUTTON", "Open Codex CLI…", ID_CODEX_ACCESS, 695, 275, 179, 28, WS_TABSTOP);
     child(hwnd, "STATIC", "", 1010, 24, 340, 850, 30, 0);
     child(hwnd, "BUTTON", "OpenCode workspace…", ID_CODING, 695, 243, 179, 29, WS_TABSTOP);
     for slot in 0..6u16 {
@@ -1515,7 +1730,19 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
         EndPaint(hwnd, &paint);
         return 0;
     }
+    if msg == WM_SIZE {
+        GUI.with(|cell| {
+            if let Ok(data) = cell.try_borrow() {
+                if let Some(web) = data.as_ref().and_then(|model| model.web.as_ref()) { web.resize(hwnd); }
+            }
+        });
+    }
     if msg == WM_DESTROY {
+        GUI.with(|cell| {
+            if let Ok(mut data) = cell.try_borrow_mut() {
+                if let Some(model) = data.as_mut() { model.web.take(); }
+            }
+        });
         KillTimer(hwnd, 1);
         PostQuitMessage(0);
         return 0;
@@ -1528,14 +1755,12 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                 WM_CREATE=>{
                     populate(hwnd);
                     model.set_models(hwnd,Vec::new());
-                    if model.smoke {
-                        model.redraw(hwnd);
-                    } else {
-                        SetTimer(hwnd,1,80,null_mut());
-                        if model.shared_only {model.load_catalogue(hwnd)} else {model.sign_in(hwnd,true)}
-                    }
+                    model.redraw(hwnd);
                 }
-                WM_TIMER=>model.progress(hwnd),
+                WM_TIMER=>{
+                    model.progress(hwnd);
+                    model.web_progress(hwnd);
+                }
                 WM_MOUSEWHEEL if !model.busy => {
                     let delta = ((w >> 16) & 0xffff) as i16;
                     if delta > 0 { model.page = model.page.saturating_sub(1); }
@@ -1543,8 +1768,8 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                     model.redraw(hwnd);
                 }
                 WM_CLOSE=>{
-                    if model.busy || model.editor_open {
-                        model.status(hwnd,"Finish the current operation or close OpenCode before closing Classroom.");
+                    if model.busy || model.editor_open || model.codex_open {
+                        model.status(hwnd,"Finish the current operation or close the coding app before closing Classroom.");
                     } else if model.device.as_ref().is_some_and(|device|!device.remembered()) {
                         model.sign_out(hwnd);
                     } else {DestroyWindow(hwnd);}
@@ -1576,22 +1801,13 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                             model.load_models(hwnd);
                         },
                         ID_WORKSPACE=>model.open_workspace(hwnd),
-                        ID_CODEX_ACCESS=>model.status(hwnd, crate::stock_codex::device_access(model.device.as_deref()).message()),
+                        ID_CODEX_ACCESS=>model.open_codex(hwnd),
                         ID_CODING=>if let Some((app,_))=model.entries.iter().find(|(app,_)| app.id == "opencode").cloned() {
                             model.start_action(hwnd,app,AppAction::Coding);
                         },
                         ID_PREV if model.page>0=>{model.page-=1; model.redraw(hwnd);}
                         ID_NEXT if (model.page+1)*6<model.visible_entries().count()=>{model.page+=1; model.redraw(hwnd);}
-                        ID_FOLDER=>if let Some(project)=model.selected_project(hwnd) {
-                            if let Some(folder)=pick_folder(hwnd) {
-                                model.folder=Some((project.id,folder));
-                                model.show_folder(hwnd);
-                                model.status(hwnd,"Local folder selected. Uploads require a separate explicit action.");
-                                model.redraw(hwnd);
-                            }
-                        } else {
-                            model.status(hwnd,"Choose an approved coding workspace first.");
-                        },
+                        ID_FOLDER=>model.choose_folder(hwnd),
                         FIRST_OPEN..=105=>if let Some((app,_))=model.current_app((id-FIRST_OPEN) as usize) {
                             let action = if model.is_member(&app) { AppAction::Open } else { AppAction::Add };
                             if model.installing.as_deref() != Some(&app.id) { model.start_action(hwnd,app,action); }
@@ -1698,11 +1914,68 @@ unsafe fn verify_hidden_controls(hwnd: Handle) -> ResultText {
     if control_text(200) != "Blender" || visible(201) {
         return Err("The Library did not isolate the recorded installed app.".into());
     }
+    GUI.with(|cell| {
+        let mut data = cell.borrow_mut();
+        let view = data.as_mut().expect("initialized Classroom window");
+        view.model_project = Some("second-project".into());
+        view.model_request = 2;
+        view.loading_models = true;
+        view.redraw(hwnd);
+        if IsWindowEnabled(ctrl(hwnd, ID_REFRESH)) == 0 || IsWindowEnabled(ctrl(hwnd, ID_SIGN_OUT)) == 0 {
+            return Err("Waiting for model choices disabled general controls.".into());
+        }
+        view.sender.send(Event::ModelOptions(1, "first-project".into(), Ok(vec!["stale".into()])))
+            .map_err(|_| "Could not inject stale model completion.")?;
+        view.progress(hwnd);
+        if !view.loading_models || !view.hosted_models.is_empty() {
+            return Err("A stale model lookup modified the active project.".into());
+        }
+        view.sender.send(Event::ModelOptions(2, "second-project".into(), Ok(vec!["eligible".into()])))
+            .map_err(|_| "Could not inject current model completion.")?;
+        view.progress(hwnd);
+        if view.loading_models || view.busy || view.hosted_models != ["eligible"] {
+            return Err("The current model lookup did not finish cleanly.".into());
+        }
+        Ok(())
+    })
+}
+
+// Keep the common native control state for both views, but do not leave
+// invisible native controls in the embedded view's focus or tab order.
+unsafe fn stash_controls(hwnd: Handle, instance: Handle) -> ResultText {
+    let mut children = Vec::new();
+    let mut child = GetWindow(hwnd, 5); // GW_CHILD
+    while !child.is_null() {
+        let next = GetWindow(child, 2); // GW_HWNDNEXT
+        if (10..=1010).contains(&GetWindowLongW(child, -12)) { // GWL_ID
+            children.push(child);
+        }
+        child = next;
+    }
+    let backing = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_CHILD,
+        0, 0, 1, 1, hwnd, null_mut(), instance, null_mut());
+    if backing.is_null() { return Err("Could not create the Classroom control host.".into()); }
+    for child in children { SetParent(child, backing); }
+    BACKING.with(|cell| cell.set(Some(backing)));
     Ok(())
 }
 
+unsafe fn restore_controls(hwnd: Handle) {
+    if let Some(backing) = BACKING.with(Cell::take) {
+        let mut child = GetWindow(backing, 5);
+        while !child.is_null() {
+            let next = GetWindow(child, 2);
+            SetParent(child, hwnd);
+            child = next;
+        }
+        DestroyWindow(backing);
+    }
+    SetWindowTextW(hwnd, wide("TTA Classroom — basic view (WebView2 unavailable)").as_ptr());
+    InvalidateRect(hwnd, null(), 1);
+}
+
 pub fn run() -> ResultText {
-    let smoke = std::env::args_os().any(|arg| arg == "--smoke-hidden");
+    let smoke = std::env::args_os().any(|arg| arg == "--smoke-hidden" || arg == "--smoke-native-fallback");
     let shared_only = smoke || std::env::args_os().any(|arg| arg == "--shared");
     GUI.with(|cell| *cell.borrow_mut() = Some(Window::new(shared_only, smoke)));
     unsafe {
@@ -1717,12 +1990,12 @@ pub fn run() -> ResultText {
                 class_extra: 0,
                 window_extra: 0,
                 instance,
-                icon: null_mut(),
+                icon: LoadIconW(instance, 101usize as *const u16),
                 cursor: LoadCursorW(null_mut(), 32512 as *const u16),
                 background: 6usize as Handle,
                 menu: null(),
                 class: class.as_ptr(),
-                small_icon: null_mut(),
+                small_icon: LoadIconW(instance, 101usize as *const u16),
             };
             if RegisterClassExW(&window) == 0 {
                 return Err("Windows could not register the Classroom window.".into());
@@ -1731,7 +2004,7 @@ pub fn run() -> ResultText {
                 0x10000,
                 class.as_ptr(),
                 wide("TTA Classroom").as_ptr(),
-                0x00ca0000,
+                0x00cf0000,
                 i32::MIN,
                 i32::MIN,
                 910,
@@ -1744,15 +2017,47 @@ pub fn run() -> ResultText {
             if hwnd.is_null() {
                 return Err("Windows could not open Classroom.".into());
             }
-            if smoke {
+            let native_only = std::env::args_os().any(|arg| arg == "--smoke-native-fallback");
+            if native_only {
                 let result = verify_hidden_controls(hwnd);
                 DestroyWindow(hwnd);
                 return result;
             }
-            ShowWindow(hwnd, 5);
-            SetFocus(ctrl(hwnd, ID_SIGN_IN));
-            UpdateWindow(hwnd);
+            let web = web::View::create(hwnd);
+            let mut web_available = web.is_ok();
+            if smoke && !web_available {
+                DestroyWindow(hwnd);
+                return Err(web.err().expect("WebView2 error"));
+            }
+            match web {
+                Ok(view) => {
+                    if let Err(error) = stash_controls(hwnd, instance) {
+                        DestroyWindow(hwnd);
+                        return Err(error);
+                    }
+                    GUI.with(|cell| cell.borrow_mut().as_mut().expect("window").web = Some(view));
+                }
+                Err(_) => restore_controls(hwnd),
+            }
+            SetTimer(hwnd, 1, 80, null_mut());
+            if !smoke {
+                GUI.with(|cell| {
+                    let mut data = cell.borrow_mut();
+                    let model = data.as_mut().expect("window");
+                    if model.shared_only { model.load_catalogue(hwnd); } else { model.sign_in(hwnd, true); }
+                });
+                ShowWindow(hwnd, 5);
+                if web_available {
+                    GUI.with(|cell| {
+                        if let Some(web) = cell.borrow().as_ref().and_then(|model| model.web.as_ref()) { web.focus(); }
+                    });
+                } else {
+                    SetFocus(ctrl(hwnd, ID_SIGN_IN));
+                }
+                UpdateWindow(hwnd);
+            }
             let mut msg: Msg = zeroed();
+            let start = std::time::Instant::now();
             loop {
                 let result = GetMessageW(&mut msg, null_mut(), 0, 0);
                 if result < 0 {
@@ -1761,9 +2066,24 @@ pub fn run() -> ResultText {
                 if result == 0 {
                     break;
                 }
-                if IsDialogMessageW(hwnd, &mut msg) == 0 {
+                if web_available || IsDialogMessageW(hwnd, &mut msg) == 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if smoke {
+                    let done = GUI.with(|cell| cell.borrow().as_ref().is_some_and(|model| model.smoke_complete));
+                    if done || start.elapsed() > std::time::Duration::from_secs(15) {
+                        DestroyWindow(hwnd);
+                        return if done { Ok(()) } else { Err("WebView2 did not complete its signed-out HTML and IPC smoke test.".into()) };
+                    }
+                } else if web_available && start.elapsed() > std::time::Duration::from_secs(15) {
+                    let ready = GUI.with(|cell| cell.borrow().as_ref().is_some_and(|model| model.web_ready));
+                    if !ready {
+                        GUI.with(|cell| { cell.borrow_mut().as_mut().expect("window").web.take(); });
+                        restore_controls(hwnd);
+                        SetFocus(ctrl(hwnd, ID_SIGN_IN));
+                        web_available = false;
+                    }
                 }
             }
             Ok(())

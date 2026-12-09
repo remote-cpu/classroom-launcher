@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<title>TTA Classroom</title>
+<link rel="stylesheet" href="/classroom.css">
+<script defer src="/classroom.js"></script>
+</head>
+<body>
+<header class="bar">
+  <img src="/brand.png" alt="The Tech Academy">
+  <div><strong>TTA Classroom</strong><small id="version"></small></div>
+  <button type="button" data-command="changelog" class="quiet">What’s new</button>
+</header>
+<main>
+  <section id="sign-in" class="welcome" aria-labelledby="welcome-title">
+    <div class="intro">
+      <p class="overline">The Tech Academy</p>
+      <h1 id="welcome-title">Welcome to<br>your Classroom.</h1>
+      <p>Find approved apps, open your Library and continue work in your own coding folder.</p>
+    </div>
+    <div class="sign-card">
+      <h2>Sign in</h2>
+      <p>Use the Google account enrolled by The Tech Academy.</p>
+      <button class="primary google" type="button" data-command="sign-in">Continue with Google <span aria-hidden="true">→</span></button>
+      <label id="remember-row" class="remember"><input id="remember" type="checkbox"> Remember on this private PC</label>
+      <p id="device-tip" class="small">For a shared PC, leave this box unchecked.</p>
+    </div>
+  </section>
+  <section id="classroom" class="classroom" hidden aria-label="Classroom">
+    <aside>
+      <nav aria-label="Classroom sections">
+        <button type="button" data-panel="store">TTA Store</button>
+        <button type="button" data-panel="library">Library</button>
+        <button type="button" data-panel="coding">Coding</button>
+        <button type="button" data-panel="account">Account</button>
+      </nav>
+    </aside>
+    <div class="workspace">
+      <section id="apps" aria-labelledby="apps-title">
+        <div class="section-bar"><div><h1 id="apps-title">TTA Store</h1></div>
+          <button type="button" data-command="refresh" class="quiet">Refresh</button>
+        </div>
+        <label for="search" class="search-label">Search apps</label>
+        <input id="search" type="search" placeholder="Search by name" autocomplete="off">
+        <p id="app-count" class="small muted"></p>
+        <div class="app-layout">
+          <ul id="app-list" class="app-list" aria-label="Apps"></ul>
+          <div id="details" class="detail-card"></div>
+        </div>
+      </section>
+      <section id="coding" aria-labelledby="coding-title" hidden>
+        <p class="overline">Local projects</p><h1 id="coding-title">Coding</h1>
+        <p class="muted">Choose the local folder your coding app can use. Files stay there until you explicitly stage them.</p>
+        <div class="detail-card coding-card">
+          <label for="project">Approved workspace</label><select id="project"></select>
+          <label for="model">OpenCode model</label><select id="model"></select>
+          <button type="button" data-command="folder">Choose local folder…</button>
+          <p id="folder" class="folder muted"></p>
+          <div class="actions">
+            <button type="button" class="primary" data-command="opencode">OpenCode workspace…</button>
+            <button type="button" data-command="codex">Open Codex CLI…</button>
+            <button type="button" data-command="stage">Stage selected folder…</button>
+            <button type="button" data-command="workspace">Open pilot workspace</button>
+          </div>
+        </div>
+      </section>
+      <section id="account" aria-labelledby="account-title" hidden>
+        <h1 id="account-title">Account</h1>
+        <div class="detail-card"><p id="identity"></p><button type="button" data-command="sign-out">Sign out / switch account</button></div>
+      </section>
+    </div>
+  </section>
+</main>
+<footer><p id="status" role="status" aria-live="polite"></p></footer>
+</body>
+</html>
