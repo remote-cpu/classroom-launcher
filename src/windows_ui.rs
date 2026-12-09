@@ -1,6 +1,6 @@
 use crate::{
     coding::{self, Project},
-    identity::{self, AccountProfile, NativeDevice},
+    identity::{self, AccountProfile, NativeDevice, Role},
     library::{self, AppStatus, InstallResult, Listing},
     personal_library::LibraryState,
 };
@@ -1062,8 +1062,11 @@ Publisher
             self.status(hwnd, "Choose the local folder for this workspace first.");
             return;
         };
-        if ask(hwnd, "Open stock Codex CLI",
-            "Open Codex CLI in this local folder and allow the Classroom gateway to send prompts and selected tool outputs to hosted Claude? Your files stay local unless you explicitly stage them.", 0x124) != 6 {
+        let disclosure = match device.role() {
+            Role::Staff => "Open Codex CLI in this local folder and allow the Classroom gateway to send prompts and selected tool outputs to hosted Claude? Your files stay local unless you explicitly stage them.",
+            Role::Student => "Open Codex CLI in this local folder? The private TTA VPS model receives prompts and selected tool output. It does not use a hosted provider. Project files are staged only when you explicitly choose to stage them.",
+        };
+        if ask(hwnd, "Open stock Codex CLI", disclosure, 0x124) != 6 {
             return;
         }
         self.codex_open = true;

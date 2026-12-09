@@ -29,7 +29,7 @@ pub struct Project {
     pub permissions: BTreeSet<String>,
 }
 
-fn valid_project(id: &str) -> bool {
+pub(crate) fn valid_project(id: &str) -> bool {
     let correct = |ch: u8| ch.is_ascii_lowercase() || ch.is_ascii_digit();
     (1..=48).contains(&id.len()) && id.bytes().next().is_some_and(correct)
         && id.bytes().all(|ch| correct(ch) || ch == b'-')

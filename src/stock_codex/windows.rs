@@ -1,10 +1,64 @@
-//! Isolated stock Windows CLI session using the existing staff Responses gateway.
+//! Isolated stock Windows CLI sessions for the two Classroom roles.
 use super::{hash, Access};
 use crate::identity::{NativeDevice, Role};
 use std::path::{Path, PathBuf};
 
-const MODEL: &str = "claude-haiku-4-5-20251001";
-const GATEWAY: &str = "/ct183/claude-codex/v1";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    StaffClaude,
+    StudentLocal,
+}
+
+impl Route {
+    fn account(device: &NativeDevice) -> Option<Self> {
+        match device.role() {
+            Role::Staff if google_staff_seat(device.seat()) => Some(Self::StaffClaude),
+            Role::Student => Some(Self::StudentLocal),
+            Role::Staff => None,
+        }
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            Self::StaffClaude => "claude-haiku-4-5-20251001",
+            Self::StudentLocal => "tta-student-local",
+        }
+    }
+
+    fn provider(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::StaffClaude => ("tta_classroom_claude", "TTA Classroom Claude", "anthropic"),
+            Self::StudentLocal => ("tta_classroom_student", "TTA Student Local", "tta"),
+        }
+    }
+
+    fn endpoint(self, project: &str) -> Result<String, String> {
+        match self {
+            Self::StaffClaude => Ok("/ct183/claude-codex/v1".into()),
+            Self::StudentLocal if crate::coding::valid_project(project) => {
+                Ok(format!("/ct183/student/codex/{project}/v1"))
+            }
+            Self::StudentLocal => Err("The student project ID is invalid.".into()),
+        }
+    }
+
+    fn available(self, catalog: &serde_json::Value) -> bool {
+        catalog["data"].as_array().is_some_and(|rows| {
+            (self == Self::StaffClaude || rows.len() == 1)
+                && rows
+                    .iter()
+                    .any(|row| row["id"] == self.model() && row["owned_by"] == self.provider().2)
+        })
+    }
+
+    fn unavailable(self) -> &'static str {
+        match self {
+            Self::StaffClaude => "Classroom has no funded Claude model available for this signed-in project.",
+            Self::StudentLocal => "The VPS local student model is unavailable for this signed-in project. OpenCode remains available.",
+        }
+    }
+}
+
 const PACKAGE_VERSION: &str = "0.174.0";
 
 // Raw executable digests from the official OpenAI release. The setup guide separately
@@ -58,7 +112,7 @@ fn account_access(device: Option<&NativeDevice>) -> Access {
     let Some(device) = device.filter(|device| device.active()) else {
         return Access::SignedOut;
     };
-    if device.role() != Role::Staff || !google_staff_seat(device.seat()) {
+    if Route::account(device).is_none() {
         return Access::NoWindowsGrant;
     }
     if !device.remembered() {
@@ -72,54 +126,82 @@ fn google_staff_seat(seat: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 2 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn private_profile_id(seat: &str, project: &str, folder: &Path) -> String {
+fn private_profile_id(route: Route, seat: &str, project: &str, folder: &Path) -> String {
+    // Preserve the released staff home so existing staff chats remain available.
+    let namespace = match route {
+        Route::StaffClaude => "tta-stock-codex-win-v1",
+        Route::StudentLocal => "tta-stock-codex-win-student-v1",
+    };
     hash(format!(
-        "tta-stock-codex-win-v1\0{seat}\0{project}\0{}",
+        "{namespace}\0{seat}\0{project}\0{}",
         folder.display()
     ))
 }
 
-fn config_args(local: &str) -> Vec<String> {
-    let entries = [
-        ("model", serde_json::json!(MODEL)),
-        ("model_provider", serde_json::json!("tta_classroom_claude")),
-        ("sandbox_mode", serde_json::json!("workspace-write")),
-        ("approval_policy", serde_json::json!("on-request")),
+fn config_args(local: &str, route: Route) -> Vec<String> {
+    use serde_json::json;
+    let (id, name, _) = route.provider();
+    let approval = match route {
+        Route::StaffClaude => "on-request",
+        Route::StudentLocal => "never",
+    };
+    let mut entries = vec![
+        ("model".into(), json!(route.model())),
+        ("model_provider".into(), json!(id)),
+        ("sandbox_mode".into(), json!("workspace-write")),
+        ("approval_policy".into(), json!(approval)),
         (
-            "sandbox_workspace_write.network_access",
-            serde_json::json!(false),
+            "sandbox_workspace_write.network_access".into(),
+            json!(false),
         ),
-        ("web_search", serde_json::json!("disabled")),
-        ("windows.sandbox", serde_json::json!("unelevated")),
-        (
-            "model_providers.tta_classroom_claude.name",
-            serde_json::json!("TTA Classroom Claude"),
-        ),
-        (
-            "model_providers.tta_classroom_claude.base_url",
-            serde_json::json!(local),
-        ),
-        (
-            "model_providers.tta_classroom_claude.wire_api",
-            serde_json::json!("responses"),
-        ),
-        (
-            "model_providers.tta_classroom_claude.supports_websockets",
-            serde_json::json!(false),
-        ),
-        (
-            "model_providers.tta_classroom_claude.request_max_retries",
-            serde_json::json!(0),
-        ),
-        (
-            "model_providers.tta_classroom_claude.stream_max_retries",
-            serde_json::json!(0),
-        ),
+        ("web_search".into(), json!("disabled")),
+        ("windows.sandbox".into(), json!("unelevated")),
     ];
+    entries.extend(
+        [
+            ("name", json!(name)),
+            ("base_url", json!(local)),
+            ("wire_api", json!("responses")),
+            ("supports_websockets", json!(false)),
+            ("request_max_retries", json!(0)),
+            ("stream_max_retries", json!(0)),
+        ]
+        .map(|(key, value)| (format!("model_providers.{id}.{key}"), value)),
+    );
     entries
         .into_iter()
         .flat_map(|(key, value)| ["-c".into(), format!("{key}={value}")])
         .collect()
+}
+
+fn student_model_catalog() -> serde_json::Value {
+    // The stock CLI may skip its models GET for custom providers. Pin the same
+    // single model after checking server entitlement; this also enables apply_patch.
+    serde_json::json!({"models": [{
+        "slug": Route::StudentLocal.model(),
+        "display_name": "TTA Private Student Qwen",
+        "description": "Local inference through TTA with short Windows project steps.",
+        "default_reasoning_level": "none",
+        "supported_reasoning_levels": [{"effort": "none", "description": "Standard"}],
+        "shell_type": "unified_exec",
+        "apply_patch_tool_type": "freeform",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": 1,
+        "base_instructions": "Work within the selected local project.",
+        "supports_reasoning_summary_parameter": false,
+        "support_verbosity": false,
+        "truncation_policy": {"mode": "tokens", "limit": 500},
+        "context_window": 12288,
+        "max_context_window": 12288,
+        "effective_context_window_percent": 95,
+        "experimental_supported_tools": [],
+        "input_modalities": ["text"],
+        "supports_search_tool": false,
+        "supports_experimental_context": false,
+        "use_responses_lite": false,
+        "supports_reasoning_effort_updates": false
+    }]})
 }
 
 fn gateway_path(method: &str, url: &str, private: &str) -> Option<String> {
@@ -150,8 +232,6 @@ mod platform {
     #[cfg(windows)]
     use crate::identity::{exclusive_file, private_dir, random, storage_root, ORIGIN};
     use serde_json::json;
-    #[cfg(windows)]
-    use serde_json::Value;
     #[cfg(windows)]
     use sha2::{Digest, Sha256};
     #[cfg(windows)]
@@ -293,26 +373,47 @@ mod platform {
         })
     }
 
+    enum Authority {
+        Staff(Grant),
+        Student,
+    }
+
     struct Gateway<'a> {
         agent: ureq::Agent,
-        grant: Grant,
+        authority: Authority,
         device: &'a NativeDevice,
         private: String,
         host: String,
         endpoint: String,
+        route: Route,
     }
 
     impl Gateway<'_> {
-        fn request(&self, method: &str, path: &str) -> ureq::Request {
-            self.agent
+        fn request(&self, method: &str, path: &str) -> Result<ureq::Request, String> {
+            let token = match (self.route, &self.authority, self.device.role()) {
+                (Route::StaffClaude, Authority::Staff(grant), Role::Staff)
+                    if Instant::now() < grant.ends =>
+                {
+                    grant.token.clone()
+                }
+                (Route::StaffClaude, Authority::Staff(_), Role::Staff) => {
+                    return Err("Classroom approval expired. Relaunch from Classroom.".into())
+                }
+                (Route::StudentLocal, Authority::Student, Role::Student) => self
+                    .device
+                    .stock_codex_student_token()
+                    .map_err(|error| error.message)?,
+                _ => return Err("Classroom approval does not match this gateway.".into()),
+            };
+            Ok(self
+                .agent
                 .request(method, &format!("{}/{path}", self.endpoint))
-                .set("Authorization", &format!("Bearer {}", self.grant.token))
+                .set("Authorization", &format!("Bearer {token}")))
         }
 
-        #[cfg(windows)]
         fn verify_catalog(&self) -> Result<(), String> {
             let response = send(
-                self.request("GET", "models")
+                self.request("GET", "models")?
                     .set("Accept", "application/json"),
                 None,
             )?;
@@ -323,18 +424,13 @@ mod platform {
                     .take(LIMIT as u64 + 1)
                     .read_to_end(&mut body)
                     .map_err(|_| "Classroom model availability could not be checked.")?;
-                let catalog: Value = serde_json::from_slice(&body)
+                let catalog: serde_json::Value = serde_json::from_slice(&body)
                     .map_err(|_| "Classroom returned an invalid model catalog.")?;
-                if body.len() <= LIMIT
-                    && catalog["data"].as_array().is_some_and(|rows| {
-                        rows.iter()
-                            .any(|row| row["id"] == MODEL && row["owned_by"] == "anthropic")
-                    })
-                {
+                if body.len() <= LIMIT && self.route.available(&catalog) {
                     return Ok(());
                 }
             }
-            Err("Classroom has no funded Claude model available for this signed-in project.".into())
+            Err(self.route.unavailable().into())
         }
 
         fn serve(&self, mut request: Request) {
@@ -347,7 +443,7 @@ mod platform {
             let Some(path) = gateway_path(method, request.url(), &self.private) else {
                 return error(404, "Unknown Classroom CLI route.");
             };
-            if !self.device.active() || Instant::now() >= self.grant.ends {
+            if !self.device.active() {
                 return error(401, "Classroom approval expired. Relaunch from Classroom.");
             }
             let headers = |key: &'static str| {
@@ -367,7 +463,10 @@ mod platform {
             let submission: Vec<_> = headers("Idempotency-Key")
                 .map(|header| header.value.as_str())
                 .collect();
-            let mut upstream = self.request(method, &path);
+            let mut upstream = match self.request(method, &path) {
+                Ok(request) => request,
+                Err(message) => return error(401, &message),
+            };
             if let [key] = submission.as_slice() {
                 if key.is_empty()
                     || key.len() > 128
@@ -438,7 +537,13 @@ mod platform {
 
     impl Drop for Gateway<'_> {
         fn drop(&mut self) {
-            let _ = send(self.request("POST", "session/revoke"), Some(b"{}"));
+            if let Authority::Staff(grant) = &self.authority {
+                let revoke = self
+                    .agent
+                    .post(&format!("{}/session/revoke", self.endpoint))
+                    .set("Authorization", &format!("Bearer {}", grant.token));
+                let _ = send(revoke, Some(b"{}"));
+            }
         }
     }
 
@@ -463,6 +568,8 @@ mod platform {
         if scope != Access::Ready {
             return Err(scope.message().into());
         }
+        let route =
+            Route::account(device).ok_or("There is no Codex route for this enrolled account.")?;
         let root = storage_root()?;
         let package = package_path(
             root.parent()
@@ -512,7 +619,12 @@ mod platform {
         let _project_lock = checkout.lock()?;
         let profile = root.join("stock-codex-windows");
         private_dir(&profile)?;
-        let profile = profile.join(private_profile_id(device.seat(), project_id, &folder));
+        let profile = profile.join(private_profile_id(
+            route,
+            device.seat(),
+            project_id,
+            &folder,
+        ));
         private_dir(&profile)?;
         let _profile_lock = exclusive_file(&profile.join("launch.lock"))?;
         let server = Server::http("127.0.0.1:0")
@@ -525,23 +637,46 @@ mod platform {
         let private = format!("/{}", random()?);
         let gateway = Gateway {
             agent: upstream()?,
-            grant: exchange(device, project_id)?,
+            authority: match route {
+                Route::StaffClaude => Authority::Staff(exchange(device, project_id)?),
+                Route::StudentLocal => Authority::Student,
+            },
             device,
             private,
             host,
-            endpoint: format!("{ORIGIN}{GATEWAY}"),
+            endpoint: format!("{ORIGIN}{}", route.endpoint(project_id)?),
+            route,
         };
         gateway.verify_catalog()?;
+        let student_catalog = if route == Route::StudentLocal {
+            let mut file = tempfile::Builder::new()
+                .prefix("student-models-")
+                .suffix(".json")
+                .tempfile_in(&profile)
+                .map_err(|_| "Could not create the private student Codex model catalog.")?;
+            serde_json::to_writer(file.as_file_mut(), &student_model_catalog())
+                .map_err(|_| "Could not write the private student Codex model catalog.")?;
+            Some(file)
+        } else {
+            None
+        };
         let mut command = Command::new(&executable);
         command
             .current_dir(&folder)
-            .args(config_args(&format!(
-                "http://{}{}",
-                gateway.host, gateway.private
-            )))
+            .args(config_args(
+                &format!("http://{}{}", gateway.host, gateway.private),
+                route,
+            ))
             .env_clear()
             .env("CODEX_HOME", &profile)
             .creation_flags(CREATE_NEW_CONSOLE);
+        if let Some(catalog) = &student_catalog {
+            let path = catalog
+                .path()
+                .to_str()
+                .ok_or("The private student Codex model catalog has an unsupported path.")?;
+            command.args(["-c", &format!("model_catalog_json={}", json!(path))]);
+        }
         for name in [
             "APPDATA",
             "LOCALAPPDATA",
@@ -606,14 +741,15 @@ mod platform {
                 .redirects(0)
                 .timeout(Duration::from_secs(3))
                 .build(),
-            grant: Grant {
+            authority: Authority::Staff(Grant {
                 token: "fixture-grant".into(),
                 ends: Instant::now() + Duration::from_secs(60),
-            },
+            }),
             device: &device,
             private: "/nonce".into(),
             host: host.clone(),
             endpoint,
+            route: Route::StaffClaude,
         };
         thread::scope(|scope| {
             scope.spawn(|| {
@@ -709,14 +845,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_current_remembered_enrolled_staff_are_locally_eligible() {
+    fn requires_current_remembered_enrollment_for_each_role() {
         let staff = crate::identity::fixture_seat(Role::Staff, "ct183-google-staff-06", false);
         assert_eq!(account_access(Some(&staff)), Access::SharedDevice);
         let private_staff =
             crate::identity::fixture_seat(Role::Staff, "ct183-google-staff-06", true);
         assert_eq!(account_access(Some(&private_staff)), Access::Ready);
         let student = crate::identity::fixture_portal(Role::Student, |_, _| panic!("offline test"));
-        assert_eq!(account_access(Some(&student)), Access::NoWindowsGrant);
+        assert_eq!(account_access(Some(&student)), Access::SharedDevice);
+        let private_student =
+            crate::identity::fixture_seat(Role::Student, "ct183-student-05", true);
+        assert_eq!(account_access(Some(&private_student)), Access::Ready);
+        assert_eq!(Route::account(&private_student), Some(Route::StudentLocal));
+        assert_eq!(Route::account(&private_staff), Some(Route::StaffClaude));
         assert_eq!(account_access(None), Access::SignedOut);
         assert!(!google_staff_seat("staff-demo"));
         assert!(!google_staff_seat("ct183-google-student-06"));
@@ -725,21 +866,80 @@ mod tests {
     #[test]
     fn private_project_profiles_and_arguments_keep_user_paths_and_credentials_separate() {
         let folder = Path::new("D:\\My Project");
-        let same = private_profile_id("seat-1", "test-a", folder);
-        assert_ne!(same, private_profile_id("seat-2", "test-a", folder));
-        assert_ne!(same, private_profile_id("seat-1", "test-b", folder));
+        let same = private_profile_id(Route::StaffClaude, "seat-1", "test-a", folder);
         assert_ne!(
             same,
-            private_profile_id("seat-1", "test-a", Path::new("E:\\Other Project"))
+            private_profile_id(Route::StaffClaude, "seat-2", "test-a", folder)
         );
-        let args = config_args("http://127.0.0.1:8080/private");
-        assert!(args.contains(&format!("model=\"{MODEL}\"")));
+        assert_ne!(
+            same,
+            private_profile_id(Route::StaffClaude, "seat-1", "test-b", folder)
+        );
+        assert_ne!(
+            same,
+            private_profile_id(
+                Route::StaffClaude,
+                "seat-1",
+                "test-a",
+                Path::new("E:\\Other Project")
+            )
+        );
+        let args = config_args("http://127.0.0.1:8080/private", Route::StaffClaude);
+        assert!(args.contains(&format!("model=\"{}\"", Route::StaffClaude.model())));
         assert!(args.contains(&"windows.sandbox=\"unelevated\"".to_owned()));
         assert!(
             args.contains(&"model_providers.tta_classroom_claude.request_max_retries=0".to_owned())
         );
-        assert!(!args.join(" ").contains(GATEWAY));
+        assert!(!args.join(" ").contains("/ct183/claude-codex"));
         assert!(!args.join(" ").contains("api_key"));
+    }
+
+    #[test]
+    fn student_uses_only_a_project_bound_local_model_and_separate_profile() {
+        use serde_json::json;
+        let student = Route::StudentLocal;
+        let staff = Route::StaffClaude;
+        assert_eq!(
+            student.endpoint("student-workspace-05").unwrap(),
+            "/ct183/student/codex/student-workspace-05/v1"
+        );
+        for invalid in ["../staff", "project?next=x", "project%2Fstaff", ""] {
+            assert!(student.endpoint(invalid).is_err());
+        }
+        let metadata = student_model_catalog();
+        let models = metadata["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["slug"], student.model());
+        assert_eq!(models[0]["apply_patch_tool_type"], "freeform");
+        assert_eq!(models[0]["shell_type"], "unified_exec");
+        let model = json!({"id":"tta-student-local", "owned_by":"tta"});
+        let hosted = json!({"id":"claude-haiku-4-5-20251001", "owned_by":"anthropic"});
+        assert!(student.available(&json!({"data":[model]})));
+        assert!(!student.available(&json!({"data":[model, hosted]})));
+        assert!(!student.available(&json!({"data":[hosted]})));
+        assert!(!student
+            .available(&json!({"data":[{"id":"tta-student-local","owned_by":"anthropic"}]})));
+        assert!(!staff.available(&json!({"data":[model]})));
+        assert!(staff.available(&json!({"data":[hosted]})));
+
+        let path = Path::new(r"D:\My Project");
+        assert_ne!(
+            private_profile_id(student, "same-seat", "test-a", path),
+            private_profile_id(staff, "same-seat", "test-a", path)
+        );
+        let args = config_args("http://127.0.0.1:8080/private", student);
+        for expected in [
+            r#"model="tta-student-local""#,
+            r#"model_provider="tta_classroom_student""#,
+            r#"approval_policy="never""#,
+            r#"sandbox_mode="workspace-write""#,
+            "model_providers.tta_classroom_student.request_max_retries=0",
+            "model_providers.tta_classroom_student.stream_max_retries=0",
+            "sandbox_workspace_write.network_access=false",
+        ] {
+            assert!(args.contains(&expected.to_owned()), "missing {expected}");
+        }
+        assert!(!args.join(" ").contains("claude"));
     }
 
     #[test]

@@ -103,6 +103,14 @@ impl NativeDevice {
         Ok(approval)
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn stock_codex_student_token(&self) -> Result<String, ApiError> {
+        if self.role != Role::Student || !self.remembered() || !self.active() {
+            return Err(ApiError::local("Use your enrolled student account on a private device."));
+        }
+        self.current_api_token()
+    }
+
     fn current_api_token(&self) -> Result<String, ApiError> {
         let mut active = self.authorization.lock().map_err(|_| ApiError::local("Sign in again."))?;
         if !self.active() { return Err(ApiError::local("Sign in again.")); }

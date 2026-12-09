@@ -32,7 +32,7 @@ On Windows, use the **TTA Store** and **My Library** tabs. Choose **Details** be
 
 For an existing OpenCode chat, or a device without a configured Classroom Codex profile, select **OpenCode → Coding workspace…** and choose its granted workspace and local folder. Opening the Store or switching coding apps leaves existing project files and chats in place.
 
-On Windows, the stock Codex pilot opens the **Codex CLI in a terminal** for an eligible staff account on a remembered private PC. It uses that account’s existing staging project and requires explicit consent before contacting the Classroom Claude gateway. Students can open their granted OpenCode workspace. [Windows Codex pilot setup](docs/windows-codex-pilot.md)
+On Windows, the pilot opens the **stock Codex CLI in a terminal** on a remembered private PC with an approved staging project and local folder. Students use the private TTA VPS model. Eligible staff can use their existing Classroom Claude route with explicit consent. OpenCode remains available. [Windows Codex pilot setup](docs/windows-codex-pilot.md)
 
 ## Managing the school Store
 

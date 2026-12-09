@@ -22,8 +22,8 @@ impl Access {
             Self::SharedDevice => "The scoped Codex profile is available only on a remembered private device.",
             Self::NoGrant => "Classroom Desktop has no scoped Codex profile for this account on this Mac. OpenCode remains available.",
             Self::NoWindowsProfile => "A verified stock Codex CLI has not been set up for this Windows account. OpenCode remains available.",
-            Self::NoWindowsGrant => "This Windows Codex CLI route requires a verified enrolled staff account. OpenCode remains available.",
-            Self::WindowsReady => "Open stock Codex CLI with a local project, subject to Classroom Claude availability.",
+            Self::NoWindowsGrant => "This Windows Codex CLI route requires a verified enrolled Classroom account. OpenCode remains available.",
+            Self::WindowsReady => "Open stock Codex CLI with an approved local project and your Classroom model.",
         }
     }
 }

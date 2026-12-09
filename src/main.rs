@@ -18,7 +18,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "Windows opens with Google sign-in. Browse the TTA Store, search your Library and see what Classroom is doing while it checks your account.";
+pub const CHANGELOG: &str = "Windows students with an approved project can open the stock Codex CLI with the private TTA VPS model. Staff keep their existing Claude route.";
 
 fn main() {
     #[cfg(target_os = "windows")]
