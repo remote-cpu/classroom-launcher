@@ -16,15 +16,16 @@ try {
     } until ($app.MainWindowHandle -ne [IntPtr]::Zero -or [DateTime]::UtcNow -ge $until)
     if ($app.MainWindowHandle -eq [IntPtr]::Zero) { throw 'The native Classroom window did not open.' }
     $window = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $releaseNotesLabel = "What" + [char]0x2019 + "s new"
     # The top-level HWND appears before WebView2 publishes its accessibility tree.
     do {
         $names = @($window.FindAll([Windows.Automation.TreeScope]::Descendants,
                                   [Windows.Automation.Condition]::TrueCondition) |
             Where-Object { -not $_.Current.IsOffscreen } | ForEach-Object { ([string]$_.Current.Name).Trim() })
-        if ($names -contains 'Continue with Google' -and $names -contains 'What’s new') { break }
+        if ($names -contains 'Continue with Google' -and $names -contains $releaseNotesLabel) { break }
         Start-Sleep -Milliseconds 200
     } until ([DateTime]::UtcNow -ge $until -or $app.HasExited)
-    foreach ($text in @('Continue with Google','What’s new')) {
+    foreach ($text in @('Continue with Google',$releaseNotesLabel)) {
         if ($names -notcontains $text) { throw "Expected native window control was missing: $text" }
     }
     foreach ($control in @('Remember on this private PC','Sign out / switch','Search apps','TTA Store','Choose folder')) {
