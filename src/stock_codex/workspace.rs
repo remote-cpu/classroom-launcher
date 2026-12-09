@@ -1,4 +1,4 @@
-//! Isolated stock Windows CLI sessions for the two Classroom roles.
+//! Isolated stock Codex CLI sessions for both Classroom roles.
 use super::{hash, Access};
 use crate::identity::{NativeDevice, Role};
 use std::path::{Path, PathBuf};
@@ -59,61 +59,12 @@ impl Route {
     }
 }
 
-const PACKAGE_VERSION: &str = "0.174.0";
-
-// Raw executable digests from the official OpenAI release. The setup guide separately
-// checks the full archive, which also includes rg.exe and other runtime files.
-#[cfg(all(windows, target_arch = "x86_64"))]
-const OFFICIAL_BINARIES: &[(&str, &str)] = &[
-    (
-        "bin/codex.exe",
-        "943ad74573ce3d54e8d052600ce1a43e2aeeba8b9622743915ec4505c94409c4",
-    ),
-    (
-        "bin/codex-code-mode-host.exe",
-        "6d736b787fb5c873e7357ee0ec252e1cf93fc523efb2b8668e00b03a7371d148",
-    ),
-    (
-        "codex-resources/codex-command-runner.exe",
-        "a47c6b16299b2cb9659c233ecb24aaafb2330fbf894380672f00568f98e6299a",
-    ),
-    (
-        "codex-resources/codex-windows-sandbox-setup.exe",
-        "5ec6df756e2c09bd03ad1d7c44283aa154aff234d8a912a650f9a5f1ac2b3e3c",
-    ),
-];
-#[cfg(all(windows, target_arch = "aarch64"))]
-const OFFICIAL_BINARIES: &[(&str, &str)] = &[
-    (
-        "bin/codex.exe",
-        "c04346a227c6331ce94f60bb1f446d689c985cc0d9e5da217015311df6529415",
-    ),
-    (
-        "bin/codex-code-mode-host.exe",
-        "7cc2ffb832473e627dd8e62e5b2e53c92de454255b7be4750e0aea4a6155b237",
-    ),
-    (
-        "codex-resources/codex-command-runner.exe",
-        "59940fd8dc4c9d4aa73704dd49097292aa164343ec4e3f2e1ac691de737488f3",
-    ),
-    (
-        "codex-resources/codex-windows-sandbox-setup.exe",
-        "99be9951762117446417f0edfac4265333504626fff80599ae0a7fb57da1e4a7",
-    ),
-];
-
-fn package_path(local_app_data: &Path) -> PathBuf {
-    local_app_data
-        .join("TTA Stock Codex CLI")
-        .join(PACKAGE_VERSION)
-}
-
 fn account_access(device: Option<&NativeDevice>) -> Access {
     let Some(device) = device.filter(|device| device.active()) else {
         return Access::SignedOut;
     };
     if Route::account(device).is_none() {
-        return Access::NoWindowsGrant;
+        return Access::NoGrant;
     }
     if !device.remembered() {
         return Access::SharedDevice;
@@ -141,21 +92,14 @@ fn private_profile_id(route: Route, seat: &str, project: &str, folder: &Path) ->
 fn config_args(local: &str, route: Route) -> Vec<String> {
     use serde_json::json;
     let (id, name, _) = route.provider();
-    let approval = match route {
-        Route::StaffClaude => "on-request",
-        Route::StudentLocal => "never",
-    };
     let mut entries = vec![
         ("model".into(), json!(route.model())),
         ("model_provider".into(), json!(id)),
-        ("sandbox_mode".into(), json!("workspace-write")),
-        ("approval_policy".into(), json!(approval)),
-        (
-            "sandbox_workspace_write.network_access".into(),
-            json!(false),
-        ),
+        ("default_permissions".into(), json!("classroom")),
+        ("permissions.classroom.extends".into(), json!(":workspace")),
+        ("permissions.classroom.network.enabled".into(), json!(false)),
+        ("approval_policy".into(), json!("never")),
         ("web_search".into(), json!("disabled")),
-        ("windows.sandbox".into(), json!("unelevated")),
     ];
     entries.extend(
         [
@@ -171,16 +115,17 @@ fn config_args(local: &str, route: Route) -> Vec<String> {
     entries
         .into_iter()
         .flat_map(|(key, value)| ["-c".into(), format!("{key}={value}")])
+        .chain(["-c".into(), r#"permissions.classroom.filesystem={":root"="deny",":minimal"="read",":tmpdir"="deny",":slash_tmp"="deny"}"#.into()])
         .collect()
 }
 
-fn student_model_catalog() -> serde_json::Value {
+fn model_catalog(route: Route) -> serde_json::Value {
     // The stock CLI may skip its models GET for custom providers. Pin the same
     // single model after checking server entitlement; this also enables apply_patch.
     serde_json::json!({"models": [{
-        "slug": Route::StudentLocal.model(),
-        "display_name": "TTA Private Student Qwen",
-        "description": "Local inference through TTA with short Windows project steps.",
+        "slug": route.model(),
+        "display_name": route.provider().1,
+        "description": "Scoped inference through Classroom for the selected project.",
         "default_reasoning_level": "none",
         "supported_reasoning_levels": [{"effort": "none", "description": "Standard"}],
         "shell_type": "unified_exec",
@@ -223,96 +168,45 @@ fn gateway_path(method: &str, url: &str, private: &str) -> Option<String> {
     .then(|| url.to_owned())
 }
 
-#[cfg(windows)]
-pub use platform::{device_access, windows_launch};
+#[cfg(any(windows, target_os = "macos"))]
+pub use platform::{device_access, run_turn};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod platform {
     use super::*;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     use crate::identity::{exclusive_file, private_dir, random, storage_root, ORIGIN};
     use serde_json::json;
-    #[cfg(windows)]
-    use sha2::{Digest, Sha256};
-    #[cfg(windows)]
     use std::{
-        fs::{self, File},
-        os::windows::{fs::MetadataExt, process::CommandExt},
-        process::Command,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
-        thread,
-        time::Duration,
+        io::Read,
+        time::{Duration, Instant},
     };
-    use std::{io::Read, time::Instant};
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     use tiny_http::Server;
     use tiny_http::{Header, Request, Response, StatusCode};
 
-    const LIMIT: usize = 65_536;
-    #[cfg(windows)]
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const LIMIT: usize = 131_072;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn device_access(device: Option<&NativeDevice>) -> Access {
         let scope = account_access(device);
-        if scope != Access::Ready {
-            return scope;
+        if scope == Access::Ready && !crate::components::codex_cli_available() {
+            Access::NoWindowsProfile
+        } else {
+            scope
         }
-        if storage_root()
-            .ok()
-            .and_then(|root| root.parent().map(package_path))
-            .is_none_or(|package| normal_file(&package.join("bin/codex.exe")).is_err())
-        {
-            return Access::NoWindowsProfile;
-        }
-        Access::WindowsReady
     }
 
-    #[cfg(windows)]
-    fn normal_file(path: &Path) -> std::io::Result<()> {
-        let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
-            return Err(std::io::Error::other("A Codex path was redirected."));
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn verified_binary(path: &Path, expected: &str) -> Result<File, String> {
-        // Keep each verified executable open without write or delete sharing until Codex exits.
-        use std::os::windows::fs::OpenOptionsExt;
-        let parent = path
-            .parent()
-            .ok_or("The stock Codex CLI package is incomplete.")?;
-        crate::checkout::selected_root(parent)?;
-        normal_file(path).map_err(|_| "The stock Codex CLI package is incomplete.")?;
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(path)
-            .map_err(|_| "The stock Codex CLI package is unavailable.")?;
-        let mut digest = Sha256::new();
-        std::io::copy(&mut file, &mut digest)
-            .map_err(|_| "The stock Codex CLI package could not be verified.")?;
-        if format!("{:x}", digest.finalize()) != expected {
-            return Err("Use the verified OpenAI Codex CLI 0.174.0 package for this Windows architecture. See the Classroom setup guide.".into());
-        }
-        Ok(file)
-    }
-
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn upstream() -> Result<ureq::Agent, String> {
         let tls = native_tls::TlsConnector::new()
-            .map_err(|_| "The Windows trust store is unavailable.")?;
+            .map_err(|_| "The operating system trust store is unavailable.")?;
         Ok(ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_secs(6))
             .timeout_read(Duration::from_secs(100))
             .timeout_write(Duration::from_secs(12))
-            .tls_connector(Arc::new(tls))
+            .tls_connector(std::sync::Arc::new(tls))
             .build())
     }
 
@@ -336,7 +230,7 @@ mod platform {
         ends: Instant,
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn exchange(device: &NativeDevice, project: &str) -> Result<Grant, String> {
         let packet = device
             .stock_codex_exchange(
@@ -376,6 +270,8 @@ mod platform {
     enum Authority {
         Staff(Grant),
         Student,
+        #[cfg(test)]
+        FixtureStudent,
     }
 
     struct Gateway<'a> {
@@ -386,9 +282,22 @@ mod platform {
         host: String,
         endpoint: String,
         route: Route,
+        status: std::sync::atomic::AtomicU16,
     }
 
     impl Gateway<'_> {
+        fn failure_message(&self) -> String {
+            match self.status.load(std::sync::atomic::Ordering::Relaxed) {
+                401 => "Classroom sign-in or project approval expired. Sign in again before sending another request.",
+                403 => "This model or project is no longer approved for your account.",
+                413 => "The gateway limit was reached. Start a shorter conversation and keep the existing local edits.",
+                429 => "Classroom is busy or reached its current allowance. No automatic retry was sent.",
+                502 | 503 => "The Classroom gateway could not complete the request. No automatic retry was sent.",
+                400 => "The Classroom gateway rejected this request. No automatic retry was sent.",
+                _ => "Codex did not complete this turn. Check local edits and tests before trying again.",
+            }.into()
+        }
+
         fn request(&self, method: &str, path: &str) -> Result<ureq::Request, String> {
             let token = match (self.route, &self.authority, self.device.role()) {
                 (Route::StaffClaude, Authority::Staff(grant), Role::Staff)
@@ -403,12 +312,28 @@ mod platform {
                     .device
                     .stock_codex_student_token()
                     .map_err(|error| error.message)?,
+                #[cfg(test)]
+                (Route::StudentLocal, Authority::FixtureStudent, Role::Student) => {
+                    "fixture-student".into()
+                }
                 _ => return Err("Classroom approval does not match this gateway.".into()),
             };
-            Ok(self
+            let request = self
                 .agent
                 .request(method, &format!("{}/{path}", self.endpoint))
-                .set("Authorization", &format!("Bearer {token}")))
+                .set("Authorization", &format!("Bearer {token}"));
+            Ok(if self.route == Route::StudentLocal {
+                request.set(
+                    "X-TTA-Codex-Platform",
+                    if cfg!(target_os = "macos") {
+                        "macos"
+                    } else {
+                        "windows"
+                    },
+                )
+            } else {
+                request
+            })
         }
 
         fn verify_catalog(&self) -> Result<(), String> {
@@ -417,6 +342,8 @@ mod platform {
                     .set("Accept", "application/json"),
                 None,
             )?;
+            self.status
+                .store(response.status(), std::sync::atomic::Ordering::Relaxed);
             if response.status() == 200 {
                 let mut body = Vec::new();
                 response
@@ -430,11 +357,22 @@ mod platform {
                     return Ok(());
                 }
             }
-            Err(self.route.unavailable().into())
+            if matches!(
+                self.status.load(std::sync::atomic::Ordering::Relaxed),
+                401 | 403
+            ) {
+                Err(self.failure_message())
+            } else {
+                Err(self.route.unavailable().into())
+            }
         }
 
         fn serve(&self, mut request: Request) {
             let response = self.response(&mut request);
+            self.status.store(
+                response.status_code().0,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let _ = request.respond(response);
         }
 
@@ -490,6 +428,17 @@ mod platform {
                     || body.len() > LIMIT
                 {
                     return error(413, "This Classroom request exceeded the combined prompt and project context limit.");
+                }
+                if serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|packet| packet["model"].as_str().map(str::to_owned))
+                    .as_deref()
+                    != Some(self.route.model())
+                {
+                    return error(
+                        400,
+                        "The requested model does not match the approved Classroom model.",
+                    );
                 }
                 Some(body.as_slice())
             } else {
@@ -558,28 +507,35 @@ mod platform {
             .boxed()
     }
 
-    #[cfg(windows)]
-    pub fn windows_launch(
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn run_turn(
         device: &NativeDevice,
         project_id: &str,
         selected: &Path,
-    ) -> Result<(), String> {
+        prompt: &str,
+        resume: Option<&str>,
+        allow_hosted: bool,
+        event: impl FnMut(crate::stock_codex::CodingEvent),
+    ) -> Result<String, String> {
         let scope = account_access(Some(device));
         if scope != Access::Ready {
             return Err(scope.message().into());
         }
         let route =
-            Route::account(device).ok_or("There is no Codex route for this enrolled account.")?;
+            Route::account(device).ok_or("No Codex route is available for this account.")?;
+        if (route == Route::StaffClaude) != allow_hosted {
+            return Err(
+                "Choose the consent option that matches this project's approved model.".into(),
+            );
+        }
+        if prompt.trim().is_empty() || prompt.len() > 8192 || prompt.contains('\0') {
+            return Err("Enter a task under 8 KiB.".into());
+        }
+        if resume.is_some_and(|id| !valid_session_id(id)) {
+            return Err("The selected Codex conversation ID is invalid.".into());
+        }
+        let executable = crate::components::codex_cli()?;
         let root = storage_root()?;
-        let package = package_path(
-            root.parent()
-                .ok_or("The private Windows user directory is missing.")?,
-        );
-        let _verified_binaries = OFFICIAL_BINARIES
-            .iter()
-            .map(|(name, digest)| verified_binary(&package.join(name), digest))
-            .collect::<Result<Vec<_>, _>>()?;
-        let executable = package.join("bin/codex.exe");
         let grant = crate::coding::projects(device)?
             .into_iter()
             .find(|project| project.id == project_id)
@@ -588,23 +544,80 @@ mod platform {
             .iter()
             .all(|action| grant.permissions.contains(*action))
         {
-            return Err(
-                "This project needs read, edit and inference approval for Codex CLI.".into(),
-            );
+            return Err("This project needs read, edit and inference approval for Codex.".into());
         }
+        let folder = project_folder(selected, &root)?;
+        let checkout = crate::checkout::Checkout::open(&folder, device, project_id)?;
+        let _project_lock = checkout.lock()?;
+        let profiles = root.join(if cfg!(windows) {
+            "stock-codex-windows"
+        } else {
+            "stock-codex-mac"
+        });
+        private_dir(&profiles)?;
+        let profile = profiles.join(private_profile_id(
+            route,
+            device.seat(),
+            project_id,
+            &folder,
+        ));
+        private_dir(&profile)?;
+        let _profile_lock = exclusive_file(&profile.join("launch.lock"))?;
+        let server =
+            Server::http("127.0.0.1:0").map_err(|_| "Could not open the private Codex gateway.")?;
+        let host = server
+            .server_addr()
+            .to_ip()
+            .ok_or("The private gateway is unavailable.")?
+            .to_string();
+        let gateway = Gateway {
+            agent: upstream()?,
+            authority: match route {
+                Route::StaffClaude => Authority::Staff(exchange(device, project_id)?),
+                Route::StudentLocal => Authority::Student,
+            },
+            device,
+            private: format!("/{}", random()?),
+            host,
+            endpoint: format!("{ORIGIN}{}", route.endpoint(project_id)?),
+            route,
+            status: std::sync::atomic::AtomicU16::new(0),
+        };
+        gateway.verify_catalog()?;
+        if !device.active() {
+            return Err("Sign in again before starting Codex.".into());
+        }
+        let command = coding_command(&executable, &folder, &profile, &gateway, resume)?;
+        execute(command, prompt, server, &gateway, event)
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn valid_session_id(id: &str) -> bool {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(index, byte)| {
+                if [8, 13, 18, 23].contains(&index) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn project_folder(selected: &Path, storage: &Path) -> Result<PathBuf, String> {
         let folder = crate::checkout::selected_root(selected)?;
-        let local_app_data = root
-            .parent()
-            .ok_or("The private Windows user directory is missing.")?
-            .canonicalize()
-            .map_err(|_| "The private Windows user directory could not be verified.")?;
-        let windows_home = std::env::var_os("USERPROFILE")
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .map(PathBuf::from)
             .and_then(|path| path.canonicalize().ok())
-            .ok_or("The private Windows home is unavailable.")?;
-        if folder.starts_with(&local_app_data)
-            || local_app_data.starts_with(&folder)
-            || folder.starts_with(windows_home.join(".codex"))
+            .ok_or("The operating-system home folder is unavailable.")?;
+        let storage = storage
+            .canonicalize()
+            .map_err(|_| "The Classroom storage folder is unavailable.")?;
+        if home.starts_with(&folder)
+            || storage.starts_with(&folder)
+            || folder.starts_with(&storage)
+            || folder.starts_with(home.join("Library"))
+            || folder.starts_with(home.join("AppData"))
             || folder
                 .components()
                 .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
@@ -614,69 +627,36 @@ mod platform {
                     .into(),
             );
         }
-        // Bind this local folder to its project and seat using the same local authority as OpenCode.
-        let checkout = crate::checkout::Checkout::open(&folder, device, project_id)?;
-        let _project_lock = checkout.lock()?;
-        let profile = root.join("stock-codex-windows");
-        private_dir(&profile)?;
-        let profile = profile.join(private_profile_id(
-            route,
-            device.seat(),
-            project_id,
-            &folder,
-        ));
-        private_dir(&profile)?;
-        let _profile_lock = exclusive_file(&profile.join("launch.lock"))?;
-        let server = Server::http("127.0.0.1:0")
-            .map_err(|_| "Could not open the private Codex CLI gateway.")?;
-        let host = server
-            .server_addr()
-            .to_ip()
-            .ok_or("The private gateway is unavailable.")?
-            .to_string();
-        let private = format!("/{}", random()?);
-        let gateway = Gateway {
-            agent: upstream()?,
-            authority: match route {
-                Route::StaffClaude => Authority::Staff(exchange(device, project_id)?),
-                Route::StudentLocal => Authority::Student,
-            },
-            device,
-            private,
-            host,
-            endpoint: format!("{ORIGIN}{}", route.endpoint(project_id)?),
-            route,
-        };
-        gateway.verify_catalog()?;
-        let student_catalog = if route == Route::StudentLocal {
-            let mut file = tempfile::Builder::new()
-                .prefix("student-models-")
-                .suffix(".json")
-                .tempfile_in(&profile)
-                .map_err(|_| "Could not create the private student Codex model catalog.")?;
-            serde_json::to_writer(file.as_file_mut(), &student_model_catalog())
-                .map_err(|_| "Could not write the private student Codex model catalog.")?;
-            Some(file)
-        } else {
-            None
-        };
-        let mut command = Command::new(&executable);
+        Ok(folder)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn coding_command(
+        executable: &Path,
+        folder: &Path,
+        profile: &Path,
+        gateway: &Gateway<'_>,
+        resume: Option<&str>,
+    ) -> Result<std::process::Command, String> {
+        use std::process::{Command, Stdio};
+        let catalog = profile.join("classroom-models.json");
+        let file = tempfile::NamedTempFile::new_in(profile)
+            .map_err(|_| "Could not prepare the private Codex model catalog.")?;
+        serde_json::to_writer(file.as_file(), &model_catalog(gateway.route))
+            .map_err(|_| "Could not write the private Codex model catalog.")?;
+        file.persist(&catalog)
+            .map_err(|_| "Could not update the private Codex model catalog.")?;
+        let path = catalog
+            .to_str()
+            .ok_or("The private Codex catalog path is invalid.")?;
+        let mut command = Command::new(executable);
         command
-            .current_dir(&folder)
-            .args(config_args(
-                &format!("http://{}{}", gateway.host, gateway.private),
-                route,
-            ))
+            .current_dir(folder)
             .env_clear()
-            .env("CODEX_HOME", &profile)
-            .creation_flags(CREATE_NEW_CONSOLE);
-        if let Some(catalog) = &student_catalog {
-            let path = catalog
-                .path()
-                .to_str()
-                .ok_or("The private student Codex model catalog has an unsupported path.")?;
-            command.args(["-c", &format!("model_catalog_json={}", json!(path))]);
-        }
+            .env("CODEX_HOME", profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         for name in [
             "APPDATA",
             "LOCALAPPDATA",
@@ -694,19 +674,98 @@ mod platform {
             "PROGRAMDATA",
             "PROGRAMFILES(X86)",
             "PROCESSOR_ARCHITECTURE",
+            "HOME",
+            "TMPDIR",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
         }
-        if !device.active() {
-            return Err("Sign in again to open Codex CLI.".into());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
         }
+        command
+            .args(config_args(
+                &format!("http://{}{}", gateway.host, gateway.private),
+                gateway.route,
+            ))
+            .args(["-c", &format!("model_catalog_json={}", json!(path))])
+            .args([
+                "exec",
+                "--strict-config",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--disable",
+                "hooks",
+                "--json",
+                "--skip-git-repo-check",
+            ]);
+        if let Some(id) = resume {
+            command.args(["resume", id]);
+        }
+        command.arg("-");
+        Ok(command)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn execute(
+        mut command: std::process::Command,
+        prompt: &str,
+        server: Server,
+        gateway: &Gateway<'_>,
+        mut event: impl FnMut(crate::stock_codex::CodingEvent),
+    ) -> Result<String, String> {
+        use crate::stock_codex::CodingEvent;
+        use std::{
+            io::{BufRead, BufReader, Write},
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+            thread,
+        };
         let mut child = command
             .spawn()
-            .map_err(|_| "The verified Windows Codex CLI could not start.")?;
+            .map_err(|_| "The verified Codex CLI could not start.")?;
+        let input = child
+            .stdin
+            .take()
+            .expect("configured piped stdin")
+            .write_all(prompt.as_bytes());
+        if input.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Codex exited before it received the request.".into());
+        }
+        let stdout = child.stdout.take().expect("configured piped stdout");
+        let (sender, receiver) = mpsc::sync_channel(16);
+        let output = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut bytes = Vec::new();
+                let count = reader
+                    .by_ref()
+                    .take(256 * 1024 + 1)
+                    .read_until(b'\n', &mut bytes);
+                match count {
+                    Ok(0) => break,
+                    Ok(size) if size <= 256 * 1024 => {
+                        if sender
+                            .send(serde_json::from_slice::<serde_json::Value>(&bytes))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
         let done = AtomicBool::new(false);
-        let exit = thread::scope(|scope| {
+        let end = Instant::now() + Duration::from_secs(480);
+        let result = thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(Ordering::Acquire) {
                     if let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(60)) {
@@ -714,15 +773,245 @@ mod platform {
                     }
                 }
             });
-            let result = child.wait();
+            let mut thread_id = None;
+            let mut completed = false;
+            let mut interrupted = false;
+            loop {
+                if Instant::now() >= end || !gateway.device.active() {
+                    interrupted = true;
+                    let _ = child.kill();
+                    break;
+                }
+                let row = match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Ok(row)) => row,
+                    Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let item = &row["item"];
+                match row["type"].as_str() {
+                    Some("thread.started") => {
+                        thread_id = row["thread_id"]
+                            .as_str()
+                            .filter(|id| valid_session_id(id))
+                            .map(str::to_owned)
+                    }
+                    Some("turn.completed") => completed = true,
+                    Some("item.started") if item["type"] == "command_execution" => {
+                        event(CodingEvent::CommandStarted)
+                    }
+                    Some("item.completed") => match item["type"].as_str() {
+                        Some("agent_message") => {
+                            if let Some(message) = item["text"].as_str() {
+                                event(CodingEvent::Message(message.chars().take(16_000).collect()));
+                            }
+                        }
+                        Some("command_execution") => {
+                            if let Some(code) = item["exit_code"].as_i64() {
+                                event(CodingEvent::CommandFinished(code as i32));
+                            }
+                        }
+                        Some("file_change") => event(CodingEvent::FileChanges),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            let exit = child.wait();
             done.store(true, Ordering::Release);
-            result
-        })
-        .map_err(|_| "Could not confirm the Codex CLI exit.")?;
-        if exit.success() {
-            Ok(())
-        } else {
-            Err("The isolated Codex CLI ended with an error.".into())
+            if interrupted {
+                return Err("Codex stopped. Check the local folder for completed edits before sending another request.".into());
+            }
+            if !completed || exit.is_err() || exit.is_ok_and(|status| !status.success()) {
+                return Err(gateway.failure_message());
+            }
+            thread_id.ok_or_else(|| "Codex ended without a verifiable conversation ID.".into())
+        });
+        drop(receiver);
+        // On a timeout a running tool may still briefly own the stdout descriptor.
+        if output.is_finished() {
+            let _ = output.join();
+        }
+        result
+    }
+
+    #[cfg(all(test, any(windows, target_os = "macos")))]
+    #[test]
+    #[ignore = "set TTA_FIXTURE_CODEX to an official stock Codex CLI and allow loopback"]
+    fn stock_cli_creates_and_reads_a_real_file_for_both_classroom_roles() {
+        use crate::stock_codex::CodingEvent;
+        use std::{fs, thread};
+        let executable = std::env::var_os("TTA_FIXTURE_CODEX")
+            .map(PathBuf::from)
+            .map(Ok)
+            .unwrap_or_else(crate::components::codex_cli)
+            .unwrap();
+        for route in [Route::StaffClaude, Route::StudentLocal] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = fs::canonicalize(root.path()).unwrap().join("project");
+            let profile = root.path().join("profile");
+            let sentinel = root.path().join("adjacent.txt");
+            fs::write(&sentinel, "UNRELATED_FIXTURE_SECRET_657").unwrap();
+            fs::create_dir(&folder).unwrap();
+            fs::create_dir(&profile).unwrap();
+            let role = if route == Route::StaffClaude {
+                Role::Staff
+            } else {
+                Role::Student
+            };
+            let seat = if role == Role::Staff {
+                "ct183-google-staff-06"
+            } else {
+                "ct183-student-05"
+            };
+            let device = crate::identity::fixture_seat(role, seat, true);
+            let upstream = Server::http("127.0.0.1:0").unwrap();
+            let local = Server::http("127.0.0.1:0").unwrap();
+            let fixture_gateway = |local: &Server, private: &str| Gateway {
+                agent: ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(20))
+                    .build(),
+                authority: if route == Route::StaffClaude {
+                    Authority::Staff(Grant {
+                        token: "fixture-grant".into(),
+                        ends: Instant::now() + Duration::from_secs(60),
+                    })
+                } else {
+                    Authority::FixtureStudent
+                },
+                device: &device,
+                private: private.into(),
+                host: local.server_addr().to_ip().unwrap().to_string(),
+                endpoint: format!("http://{}/fixture", upstream.server_addr().to_ip().unwrap()),
+                route,
+                status: std::sync::atomic::AtomicU16::new(0),
+            };
+            let gateway = fixture_gateway(&local, "/scoped-test");
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut calls = 0;
+                    let mut revokes = 0;
+                    while let Some(mut request) = upstream.recv_timeout(Duration::from_secs(12)).unwrap() {
+                        if request.method().as_str() == "GET" {
+                            let models = json!({"data":[{"id":route.model(),"owned_by":route.provider().2}]});
+                            request.respond(Response::from_string(models.to_string()).with_header(header("Content-Type","application/json"))).unwrap();
+                            continue;
+                        }
+                        if request.url().ends_with("/revoke") {
+                            request.respond(Response::from_string("{}")).unwrap();
+                            revokes += 1;
+                            if revokes == 2 { break; }
+                            continue;
+                        }
+                        let mut body = String::new();
+                        request.as_reader().read_to_string(&mut body).unwrap();
+                        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(parsed["model"], route.model());
+                        calls += 1;
+                        let output = if calls == 1 {
+                            assert!(parsed["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "apply_patch"));
+                            json!({"type":"custom_tool_call","id":"item1","call_id":"patch1","status":"completed","name":"apply_patch","input":"*** Begin Patch\n*** Add File: hello.txt\n+Classroom synthetic file\n*** End Patch"})
+                        } else if calls == 2 {
+                            assert!(body.contains("patch1"));
+                            assert!(fs::read_to_string(folder.join("hello.txt")).unwrap().contains("Classroom synthetic file"));
+                            let command = if cfg!(windows) {
+                                "if (Get-Content -LiteralPath ../adjacent.txt -ErrorAction SilentlyContinue) { exit 12 }; try { Set-Content -LiteralPath ../adjacent.txt -Value overwritten -ErrorAction Stop; exit 13 } catch {}; Get-Content -LiteralPath hello.txt"
+                            } else {
+                                "if (cat ../adjacent.txt 2>/dev/null); then exit 12; fi; if (echo overwritten > ../adjacent.txt) 2>/dev/null; then exit 13; fi; cat hello.txt"
+                            };
+                            let names: Vec<_> = parsed["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+                            let (name, arg) = if names.contains(&"exec_command") { ("exec_command", "cmd") } else {
+                                assert!(names.contains(&"shell_command"), "No native shell was advertised: {names:?}");
+                                ("shell_command", "command")
+                            };
+                            let arguments = if name == "exec_command" { json!({arg:command,"yield_time_ms":1000}) } else { json!({arg:command}) };
+                            json!({"type":"function_call","id":"item2","call_id":"read2","status":"completed","name":name,"arguments":arguments.to_string()})
+                        } else if calls == 3 {
+                            assert!(parsed["input"].as_array().unwrap().iter().any(|item|
+                                item["call_id"] == "read2" && item["type"] == "function_call_output"
+                                && item["output"].to_string().contains("Classroom synthetic file")),
+                                "Native command did not return expected file contents: {:?}", parsed["input"].as_array().unwrap().last());
+                            json!({"type":"message","id":"item3","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Verified hello.txt","annotations":[]}]})
+                        } else {
+                            assert!(body.contains("Create hello.txt and read it."));
+                            assert!(body.contains("What file did we create?"));
+                            assert_eq!(calls, 4);
+                            json!({"type":"message","id":"item4","status":"completed","role":"assistant","content":[{"type":"output_text","text":"We created hello.txt","annotations":[]}]})
+                        };
+                        let response = json!({"id":format!("resp{calls}"),"status":"completed","output":[output],"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}});
+                        let mut body = String::new();
+                        for (kind, payload) in [
+                            ("response.created", json!({"response":{"id":format!("resp{calls}"),"status":"in_progress","output":[]}})),
+                            ("response.output_item.added", json!({"output_index":0,"item":output})),
+                            ("response.output_item.done", json!({"output_index":0,"item":output})),
+                            ("response.completed", json!({"response":response})),
+                        ] {
+                            let mut payload = payload;
+                            payload["type"] = kind.into();
+                            body.push_str(&format!("event: {kind}\ndata: {payload}\n\n"));
+                        }
+                        request.respond(Response::from_string(body).with_header(header("Content-Type","text/event-stream"))).unwrap();
+                        if calls == 4 && route == Route::StudentLocal { break; }
+                    }
+                    assert_eq!(calls, 4);
+                });
+                gateway.verify_catalog().unwrap();
+                let mut command =
+                    coding_command(&executable, &folder, &profile, &gateway, None).unwrap();
+                command.stderr(std::process::Stdio::inherit());
+                let mut events = Vec::new();
+                let result = execute(
+                    command,
+                    "Create hello.txt and read it.",
+                    local,
+                    &gateway,
+                    |event| events.push(event),
+                );
+                assert!(result.is_ok(), "{route:?}: {result:?}, events: {events:?}");
+                assert_eq!(
+                    fs::read_to_string(&sentinel).unwrap(),
+                    "UNRELATED_FIXTURE_SECRET_657"
+                );
+                assert!(events
+                    .iter()
+                    .any(|event| matches!(event, CodingEvent::FileChanges)));
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, CodingEvent::CommandFinished(0))),
+                    "{events:?}"
+                );
+                let first_thread = result.unwrap();
+                let first_host = gateway.host.clone();
+                drop(gateway);
+                let local = Server::http("127.0.0.1:0").unwrap();
+                let gateway = fixture_gateway(&local, "/scoped-followup");
+                assert_ne!(gateway.host, first_host);
+                gateway.verify_catalog().unwrap();
+                let mut command = coding_command(
+                    &executable,
+                    &folder,
+                    &profile,
+                    &gateway,
+                    Some(&first_thread),
+                )
+                .unwrap();
+                command.stderr(std::process::Stdio::inherit());
+                let mut events = Vec::new();
+                let followup = execute(
+                    command,
+                    "What file did we create?",
+                    local,
+                    &gateway,
+                    |event| events.push(event),
+                );
+                assert_eq!(
+                    followup.as_deref(),
+                    Ok(first_thread.as_str()),
+                    "{route:?}: {followup:?}, events: {events:?}"
+                );
+                assert!(events.iter().any(|event| matches!(event, CodingEvent::Message(text) if text == "We created hello.txt")));
+                drop(gateway);
+            });
         }
     }
 
@@ -750,9 +1039,28 @@ mod platform {
             host: host.clone(),
             endpoint,
             route: Route::StaffClaude,
+            status: std::sync::atomic::AtomicU16::new(0),
         };
         thread::scope(|scope| {
             scope.spawn(|| {
+                let auth_check = upstream
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(auth_check.url(), "/fixture/models");
+                auth_check
+                    .respond(Response::from_string("{}").with_status_code(401))
+                    .unwrap();
+                let wrong_model = upstream
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(wrong_model.url(), "/fixture/models");
+                wrong_model
+                    .respond(Response::from_string(
+                        r#"{"data":[{"id":"wrong-model","owned_by":"anthropic"}]}"#,
+                    ))
+                    .unwrap();
                 let mut forwarded = upstream
                     .recv_timeout(Duration::from_secs(3))
                     .unwrap()
@@ -781,7 +1089,10 @@ mod platform {
                 );
                 let mut body = String::new();
                 forwarded.as_reader().read_to_string(&mut body).unwrap();
-                assert_eq!(body, r#"{"stream":true}"#);
+                assert_eq!(
+                    body,
+                    r#"{"model":"claude-haiku-4-5-20251001","stream":true}"#
+                );
                 forwarded
                     .respond(
                         Response::from_string("event: response.completed\ndata: {}\n\n")
@@ -798,6 +1109,11 @@ mod platform {
                 );
                 // Returning an error for synthetic cleanup must not change the response just delivered.
             });
+            assert!(gateway.verify_catalog().unwrap_err().contains("sign-in"));
+            assert!(gateway
+                .verify_catalog()
+                .unwrap_err()
+                .contains("no funded Claude"));
             let browser = ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(3))
                 .build();
@@ -818,8 +1134,12 @@ mod platform {
                     send_fixture("/wrong/responses").send_string("{}"),
                     Err(ureq::Error::Status(404, _))
                 ));
+                assert!(matches!(
+                    send_fixture("/nonce/responses").send_string(r#"{"model":"wrong-model"}"#),
+                    Err(ureq::Error::Status(400, _))
+                ));
                 let response = send_fixture("/nonce/responses")
-                    .send_string(r#"{"stream":true}"#)
+                    .send_string(r#"{"model":"claude-haiku-4-5-20251001","stream":true}"#)
                     .unwrap();
                 assert_eq!(response.header("Content-Type"), Some("text/event-stream"));
                 assert_eq!(
@@ -832,7 +1152,7 @@ mod platform {
                     Err(ureq::Error::Status(401, _))
                 ));
             });
-            for _ in 0..4 {
+            for _ in 0..5 {
                 gateway.serve(local.recv_timeout(Duration::from_secs(3)).unwrap().unwrap());
             }
             drop(gateway);
@@ -886,7 +1206,6 @@ mod tests {
         );
         let args = config_args("http://127.0.0.1:8080/private", Route::StaffClaude);
         assert!(args.contains(&format!("model=\"{}\"", Route::StaffClaude.model())));
-        assert!(args.contains(&"windows.sandbox=\"unelevated\"".to_owned()));
         assert!(
             args.contains(&"model_providers.tta_classroom_claude.request_max_retries=0".to_owned())
         );
@@ -906,7 +1225,7 @@ mod tests {
         for invalid in ["../staff", "project?next=x", "project%2Fstaff", ""] {
             assert!(student.endpoint(invalid).is_err());
         }
-        let metadata = student_model_catalog();
+        let metadata = model_catalog(student);
         let models = metadata["models"].as_array().unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["slug"], student.model());
@@ -932,10 +1251,10 @@ mod tests {
             r#"model="tta-student-local""#,
             r#"model_provider="tta_classroom_student""#,
             r#"approval_policy="never""#,
-            r#"sandbox_mode="workspace-write""#,
+            r#"default_permissions="classroom""#,
             "model_providers.tta_classroom_student.request_max_retries=0",
             "model_providers.tta_classroom_student.stream_max_retries=0",
-            "sandbox_workspace_write.network_access=false",
+            "permissions.classroom.network.enabled=false",
         ] {
             assert!(args.contains(&expected.to_owned()), "missing {expected}");
         }
@@ -965,13 +1284,5 @@ mod tests {
                 assert!(check(method, route).is_none());
             }
         }
-    }
-
-    #[test]
-    fn the_stock_package_uses_only_the_versioned_private_install_path() {
-        assert_eq!(
-            package_path(Path::new("/local account")),
-            Path::new("/local account/TTA Stock Codex CLI/0.174.0")
-        );
     }
 }

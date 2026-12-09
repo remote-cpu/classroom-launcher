@@ -19,6 +19,16 @@ Use an authorized installed copy of each app. Verify the path shown on the **Ope
 
 **Install** uses a supported exact WinGet package first. On an availability failure, test the verified publisher installer for OpenCode, Visual Studio Code or Blender on x64 or ARM64, or Arduino IDE on x64. Check that cancelling or a Windows security rejection ends the attempt. For titles with no verified installer for the device, including Processing, Godot and custom entries, use the official publisher page. Confirm the app is detected before adding it to the personal Library.
 
+## Codex in Classroom 0.1.7
+
+Test from an extracted archive as a standard Windows user. Record the archive hash, Windows architecture, and whether Windows permits the app to open. A test blocked by Windows policy is a blocked test. Keep the normal protections enabled.
+
+1. On a private device, sign in with the enrolled tester's own Google account. Check the displayed role and setup checklist. Use an authorized test account of each role for coverage; a staff sign-in alone verifies staff only.
+2. Choose **Install / update Codex CLI**. Watch the download percentage and verification state. Once ready, repeat the action and confirm that the installed version can be reused. On a separate offline attempt, check that a specific failed step and a retry are visible.
+3. Select the granted staging project and an empty local folder. Choose **Open Codex with TTA AI**. Check the folder and account. An eligible staff seat must consent before sending material to Claude. The student route requires an assigned project and the private school model.
+4. In the Classroom coding window ask “Create hello.txt containing Hello Classroom.” Check the file in Explorer. In the same chat ask “Read hello.txt and tell me exactly what it contains.” Verify the answer matches the file. Record any first-run Windows sandbox or OS prompt.
+5. Sign out and make sure the next user cannot see the previous conversation or use the previous seat's project. Keep the folder in place for its owner. If a step fails, report its name and visible error without sharing tokens, raw logs, or private project content.
+
 ## Coding and staged files
 
 1. For each enrolled role choose a disposable *local folder* and its approved project. Select **OpenCode → Coding workspace…**. Verify stock Desktop 2.4.5 or 2.4.6 opens the normal project and reads or changes only this checkout. Use a small original app. Request an edit and see the actual file change. Confirm the model and runner recorded by OpenCode.

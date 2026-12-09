@@ -91,7 +91,7 @@ impl NativeDevice {
         )
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn stock_codex_exchange(&self, data: Value) -> Result<Value, ApiError> {
         if self.role != Role::Staff || !self.remembered() || !self.active() {
             return Err(ApiError::local("Use an enrolled staff account on a private device."));
@@ -103,7 +103,7 @@ impl NativeDevice {
         Ok(approval)
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) fn stock_codex_student_token(&self) -> Result<String, ApiError> {
         if self.role != Role::Student || !self.remembered() || !self.active() {
             return Err(ApiError::local("Use your enrolled student account on a private device."));

@@ -141,6 +141,8 @@
     const assetsChanged = !state || changedUser || state.canApps !== next.canApps
       || state.installing !== next.installing || state.projects.length !== next.projects.length
       || JSON.stringify(state.apps) !== JSON.stringify(next.apps);
+    const previousDraft = state?.codex?.restorePrompt;
+    const openingChat = next.codex && !state?.codex;
     state = next;
     for (const version of document.querySelectorAll(".version")) version.textContent = "Classroom " + next.version;
     byId("sign-in").hidden = next.signedIn;
@@ -163,14 +165,40 @@
       if (button.dataset.command === "stage") button.hidden = !next.canReviewStage;
       if (button.dataset.command === "workspace") button.hidden = !(next.hasWorkspace ?? next.controls.workspace);
     }
+    const codex = next.codex;
+    byId("components-progress").textContent = next.componentProgress || "";
+    const steps = next.setup || [];
+    const complete = steps.filter(step => step.complete).length;
+    byId("setup-bar").value = complete;
+    byId("setup-count").textContent = complete + " of 5 steps complete";
+    document.querySelector("[data-command=install-codex]").classList.toggle("primary", !!steps.length && !steps[1]?.complete);
+    document.querySelector("[data-command=codex]").classList.toggle("primary", !steps.length || !!steps[1]?.complete);
+    byId("setup-next").textContent = next.setupNext ? "Next · " + next.setupNext : "";
+    const checklist = byId("coding-steps");
+    const signature = JSON.stringify(steps);
+    if (checklist.dataset.steps !== signature) {
+      checklist.dataset.steps = signature;
+      checklist.replaceChildren(...steps.map(step => element("li", (step.complete ? "✓ " : "") + step.name)));
+    }
+    byId("codex-chat").hidden = !codex;
+    const output = byId("codex-output");
+    if (output.textContent !== (codex?.output || "")) {
+      output.textContent = codex?.output || "";
+      output.scrollTop = output.scrollHeight;
+    }
+    byId("codex-chat-folder").textContent = codex?.folder || "";
+    byId("codex-prompt").disabled = byId("codex-send").disabled = !codex || codex.running;
+    if (!codex) byId("codex-prompt").value = "";
+    else if (codex.restorePrompt && codex.restorePrompt !== previousDraft) byId("codex-prompt").value = codex.restorePrompt;
     const railCoding = document.querySelector(".rail [data-panel=coding]");
-    railCoding.hidden = !next.projects.length;
-    byId("projects-title").parentElement.hidden = !(next.hasWorkspace ?? next.controls.workspace) && !next.projects.length;
+    railCoding.hidden = false;
+
     if (!next.signedIn && changedUser) byId("remember").checked = false;
     if (changedUser) {
       tab = appTab = "store";
       selected = "";
       byId("search").value = "";
+      byId("opencode-fallback").open = false;
       byId(next.signedIn ? "classroom" : "sign-in").querySelector("button")?.focus();
     }
     if (!next.signedIn) {
@@ -189,7 +217,9 @@
     options(byId("model"), next.models, next.selectedModel);
     byId("project").disabled = !next.canSelectProject;
     byId("model").disabled = !next.canSelectModel;
+    if (openingChat) tab = "coding";
     showPanel();
+    if (openingChat) byId("codex-prompt").focus();
     if (assetsChanged && tab !== "coding") renderApps();
   };
   document.addEventListener("click", event => {
@@ -220,6 +250,20 @@
       send("app", { id: appId, action: appAction });
     }
   });
+  byId("codex-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!event.isTrusted || !state?.codex || state.codex.running) return;
+    const field = byId("codex-prompt");
+    const prompt = field.value.trim();
+    if (!prompt || new TextEncoder().encode(JSON.stringify(prompt)).length > 900) {
+      field.setCustomValidity("Use a shorter prompt, up to 900 bytes.");
+      field.reportValidity();
+      return;
+    }
+    send("coding-prompt", prompt);
+    field.value = "";
+  });
+  byId("codex-prompt").addEventListener("input", event => event.target.setCustomValidity(""));
   byId("search").addEventListener("input", () => state?.signedIn && renderApps());
   byId("project").addEventListener("change", () => send("project", byId("project").value));
   byId("model").addEventListener("change", () => send("model", byId("model").value));

@@ -2,7 +2,7 @@
 
 TTA Classroom opens approved installed apps and enrolled coding workspaces in a native Windows or macOS app. An enrolled Google account is required for classroom access.
 
-Download a ZIP for your device from the [official releases page](https://github.com/shamstta/classroom-launcher/releases). Check it against that release's `SHA256SUMS.txt`, extract the archive and follow the included setup notes. Choose Windows x64 for Intel or AMD, Windows ARM64 for Windows on Arm, or universal macOS for Apple silicon and Intel. Install the coding app authorized for your device. The pilot supports a separately enrolled stock Codex profile on Mac and the existing [OpenCode Desktop](https://opencode.ai/download) workspace. See [preview setup and testing](PRIVATE-TEST.md) for device sign-in, local projects, explicit staging and feedback.
+Download a ZIP for your device from the [official releases page](https://github.com/shamstta/classroom-launcher/releases). Check it against that release's `SHA256SUMS.txt`, extract the archive and follow the included setup notes. Choose Windows x64 for Intel or AMD, Windows ARM64 for Windows on Arm, or universal macOS for Apple silicon and Intel. Use the setup instructions for the version you downloaded. See [preview setup and testing](PRIVATE-TEST.md) for device sign-in, local projects, explicit staging and feedback.
 
 These GitHub preview packages use unsigned Windows executables and an ad-hoc-signed macOS app without Apple notarization. Keep OS protections enabled and use an existing working launcher if your OS blocks the preview.
 
@@ -26,13 +26,14 @@ For a supported Mac app, Classroom can use an existing Homebrew installation. It
 
 ## Open a coding project
 
-On an enrolled private Mac with a configured TTA Codex Desktop profile, choose **Open Codex…** and select a local project folder. Classroom verifies the scoped profile and the signed app. If that profile already has a window open, switch to it and choose **File → Open Folder**. An integrated Codex launch requires that profile to belong to the signed-in Classroom account.
+### One-download pilot (0.1.7)
 
-On Windows, use the **TTA Store** and **My Library** tabs. Choose **Details** beside an app to see its installed version and available actions. The left sidebar shows your signed-in account and granted project controls.
+1. Extract the archive for your device and open **TTA Classroom**. Choose **Continue with Google** and use your enrolled account. This Codex pilot uses a remembered private-device approval. On a shared computer, use the temporary Classroom session and your available OpenCode workspace.
+2. Choose **Install/update latest Codex CLI and required components** inside Classroom. Keep the window open while it downloads and verifies the official OpenAI tools. If setup stops, read the failed step and retry when its cause is resolved.
+3. Select one of your approved staging projects and a dedicated local folder. Choose **Open Codex with TTA AI**. Eligible staff can approve the project's Claude route. Students use the school's private model on an eligible project.
+4. Enter a small first request in Classroom, such as “Create hello.txt containing Hello Classroom.” Open the selected folder to check the result. Then ask Codex to read the file back. Uploading work to staging is a separate action.
 
-For an existing OpenCode chat, or a device without a configured Classroom Codex profile, select **OpenCode → Coding workspace…** and choose its granted workspace and local folder. Opening the Store or switching coding apps leaves existing project files and chats in place.
-
-On Windows, the pilot opens the **stock Codex CLI in a terminal** on a remembered private PC with an approved staging project and local folder. Students use the private TTA VPS model. Eligible staff can use their existing Classroom Claude route with explicit consent. OpenCode remains available. [Windows Codex pilot setup](docs/windows-codex-pilot.md)
+A missing project grant, unavailable model, or expired sign-in appears in Classroom. Sign in again if prompted. For an existing OpenCode chat, use **OpenCode → Coding workspace…** with its original workspace and local folder.
 
 ## Managing the school Store
 

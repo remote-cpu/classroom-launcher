@@ -42,8 +42,11 @@ async function signedInChecks(page, role) {
     accountMode: role + ' · Private PC', hasWorkspace: true, canReviewStage: role === 'Staff', folder: 'Selected local project', apps, canApps: true,
     projects: [project], selectedProject: project, canSelectProject: true,
     models: ['Private local Qwen'], selectedModel: 'Private local Qwen', canSelectModel: false,
+    setup: ['Google sign-in', 'Codex CLI', 'Approved workspace', 'Local folder', 'Coding session']
+      .map((name, index) => ({name, complete: index !== 1 && index !== 4})), setupNext: 'Install / update Codex CLI',
     controls: { 'sign-out': true, refresh: true, workspace: true, stage: role === 'Staff', folder: true,
-      opencode: true, codex: true, changelog: true, help: true }, status: 'Checking the approved coding models…',
+      'install-codex': true, 'close-codex': true,
+      opencode: true, codex: true, changelog: true, help: true }, status: 'Choose a local folder for your approved project.',
   };
   const render = value => page.evaluate(data => window.renderClassroom(data), value);
   await render({...signedOut, sharedOnly:false, status:'Restoring your saved sign-in…', controls:{...signedOut.controls, 'sign-in':false}});
@@ -96,6 +99,38 @@ async function signedInChecks(page, role) {
   }
   await rail.getByRole('button', {name:'Open pilot workspace'}).click();
   assert.equal((await lastMessage()).type, 'workspace');
+  await rail.getByRole('button', {name:'Coding setup…'}).click();
+  assert.equal(await page.getByRole('progressbar').getAttribute('value'), '3');
+  const fallback = page.locator('#opencode-fallback');
+  assert.equal(await fallback.evaluate(node => node.open), false);
+  await fallback.locator('summary').click();
+  assert.equal(await fallback.evaluate(node => node.open), true);
+  await fallback.locator('summary').click();
+  assert.match(await page.locator('#coding-steps').innerText(), /✓ Google sign-in/);
+  await page.getByRole('button', {name:'Install / update Codex CLI'}).click();
+  assert.equal((await lastMessage()).type, 'install-codex');
+  await render({...state, componentProgress:'Downloading Codex CLI… 40%'});
+  assert.match(await page.locator('#components-progress').innerText(), /40%/);
+  await snapshot(page, 'windows-setup-' + role.toLowerCase());
+  await page.getByRole('button', {name:'Choose local folder…'}).click();
+  assert.equal((await lastMessage()).type, 'folder');
+  await page.getByRole('button', {name:'Open Codex with TTA AI'}).click();
+  assert.equal((await lastMessage()).type, 'codex');
+  const codex = {folder:'Local test folder', output:'Ready for requests', running:false};
+  await render({...state, codex});
+  await page.locator('#codex-prompt').fill('Run the booking tests.');
+  await page.getByRole('button', {name:'Send', exact:true}).click();
+  assert.deepEqual(await lastMessage(), {type:'coding-prompt',value:'Run the booking tests.'});
+  await render({...state, codex:{...codex, running:true, output:'Running a local command…'}});
+  assert.equal(await page.getByRole('button', {name:'Send',exact:true}).isEnabled(), false);
+  await render({...state, codex:{...codex, output:'3 tests passed'}});
+  await snapshot(page, 'windows-codex-' + role.toLowerCase());
+  await render({...state, codex:{...codex, output:'Sign-in expired.', restorePrompt:'Run the booking tests.'}});
+  assert.equal(await page.locator('#codex-prompt').inputValue(), 'Run the booking tests.');
+  await page.getByRole('button', {name:'Close coding session'}).click();
+  assert.equal((await lastMessage()).type, 'close-codex');
+  await render(state);
+  await store.click();
   await page.setViewportSize({width:390,height:844});
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await snapshot(page, 'windows-narrow-' + role.toLowerCase());

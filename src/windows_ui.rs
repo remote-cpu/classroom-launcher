@@ -54,6 +54,13 @@ const ID_WORKSPACE: u16 = 22;
 const ID_STORE: u16 = 23;
 const ID_LIBRARY: u16 = 26;
 const ID_CODEX_ACCESS: u16 = 27;
+const ID_INSTALL_CODEX: u16 = 28;
+const ID_CODEX_OUTPUT: u16 = 29;
+const ID_CODEX_PROMPT: u16 = 30;
+const ID_CODEX_SEND: u16 = 31;
+const ID_CODEX_CLOSE: u16 = 32;
+const ID_SETUP_BAR: u16 = 33;
+const ID_SETUP_COUNT: u16 = 34;
 const ID_SEARCH: u16 = 24;
 const ID_CODING: u16 = 25;
 const FIRST_DETAILS: u16 = 130;
@@ -145,6 +152,16 @@ struct FileName {
     extra: u32,
 }
 
+#[repr(C)]
+struct CommonControls {
+    size: u32,
+    classes: u32,
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn InitCommonControlsEx(info: *const CommonControls) -> i32;
+}
 #[link(name = "User32")]
 extern "system" {
     fn RegisterClassExW(info: *const WindowClass) -> u16;
@@ -336,7 +353,10 @@ enum Event {
     SignedOut(ResultText),
     AppReady(Session, Result<(Listing, AppStatus, Vec<Project>, AppAction), String>),
     ModelOptions(u64, String, Result<Vec<String>, String>),
-    CodexFinished(ResultText),
+    CodexFinished(Result<String, String>),
+    CodexEvent(crate::stock_codex::CodingEvent),
+    ComponentProgress(String),
+    ComponentsFinished(Result<PathBuf, String>),
     SetupPhase(Session, &'static str),
     SetupDone(Session, Listing, Result<InstallResult<AppStatus>, String>),
     StagePlan(Result<(String, PathBuf, coding::StagePlan), String>),
@@ -349,6 +369,15 @@ enum AppAction { Open, Add, Install, Update, Details, Coding }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LibraryTab { Store, Library }
+
+struct CodexChat {
+    project: String,
+    folder: PathBuf,
+    session: Option<String>,
+    output: String,
+    sent_prompt: String,
+    restore_prompt: Option<String>,
+}
 
 struct Window {
     sender: Sender<Event>,
@@ -368,6 +397,10 @@ struct Window {
     model_request: u64,
     loading_models: bool,
     codex_open: bool,
+    codex_chat: Option<CodexChat>,
+    installing_components: bool,
+    component_progress: String,
+    components_ready: bool,
     web: Option<web::View>,
     web_ready: bool,
     smoke_complete: bool,
@@ -407,6 +440,10 @@ impl Window {
             model_request: 0,
             loading_models: false,
             codex_open: false,
+            codex_chat: None,
+            installing_components: false,
+            component_progress: String::new(),
+            components_ready: crate::components::codex_cli_available(),
             web: None,
             web_ready: false,
             smoke_complete: false,
@@ -460,6 +497,7 @@ impl Window {
         self.current_device(Some(device)) && device.active()
     }
     fn clear_app_access(&mut self) {
+        self.codex_chat = None;
         self.approved = false;
         self.verified = false;
         self.members.clear();
@@ -484,7 +522,7 @@ impl Window {
         show(hwnd, ID_SHARED, !signed && !self.shared_only);
         enable(hwnd, ID_SHARED, !self.busy);
         enable(hwnd, ID_SIGN_IN, !self.busy && !self.editor_open && !self.codex_open);
-        enable(hwnd, ID_SIGN_OUT, !self.busy);
+        enable(hwnd, ID_SIGN_OUT, !self.busy && !self.codex_open);
         enable(hwnd, ID_REMEMBER, !self.busy);
         enable(hwnd, ID_FOLDER, !self.busy);
         enable(hwnd, ID_REFRESH, !self.busy && self.installing.is_none());
@@ -509,7 +547,8 @@ impl Window {
             !self.busy && !self.loading_models && !self.hosted_models.is_empty() && self.verified,
         );
         enable(hwnd, ID_WORKSPACE, !self.busy && self.verified);
-        enable(hwnd, ID_CODEX_ACCESS, !self.busy && !self.codex_open && self.verified);
+        enable(hwnd, ID_CODEX_ACCESS, !self.busy && !self.codex_open && !self.installing_components && self.verified);
+        enable(hwnd, ID_INSTALL_CODEX, !self.busy && !self.codex_open && !self.installing_components);
         show(hwnd, ID_CODEX_ACCESS, signed);
         enable(hwnd, ID_CODING, !self.busy && !self.editor_open && self.verified && self.approved
             && self.entries.iter().any(|(app, _)| app.id == "opencode"));
@@ -579,6 +618,7 @@ impl Window {
                 label(hwnd, FIRST_GET + slot, install);
             }
         }
+        self.redraw_native_codex(hwnd);
         let account = if self.verified {
             self.device
                 .as_ref()
@@ -786,6 +826,7 @@ impl Window {
         });
     }
     fn sign_out(&mut self, hwnd: Handle) {
+        if self.codex_open { return; }
         let Some(device) = self.device.clone() else {
             return;
         };
@@ -798,6 +839,9 @@ impl Window {
         {
             return;
         }
+        self.codex_chat = None;
+        label(hwnd, ID_CODEX_PROMPT, "");
+        label(hwnd, ID_CODEX_OUTPUT, "");
         self.busy = true;
         self.status(hwnd, "Revoking the Classroom session…");
         self.redraw(hwnd);
@@ -1042,19 +1086,71 @@ Publisher
             let _ = tx.send(Event::Staged(result));
         });
     }
+    fn redraw_native_codex(&self, hwnd: Handle) {
+        let chat = self.codex_chat.as_ref().filter(|_| self.web.is_none());
+        for id in [ID_CODEX_OUTPUT, ID_CODEX_PROMPT, ID_CODEX_SEND, ID_CODEX_CLOSE] {
+            show(hwnd, id, chat.is_some());
+            enable(hwnd, id, id == ID_CODEX_OUTPUT || !self.codex_open);
+        }
+        let steps = self.setup_steps(hwnd);
+        let count = steps.iter().filter(|step| **step).count();
+        label(hwnd, ID_SETUP_COUNT, &format!("{count} of 5 steps complete · {}", crate::onboarding_ui::setup_next(steps)));
+        unsafe { SendMessageW(ctrl(hwnd, ID_SETUP_BAR), 0x0402, count, 0); } // PBM_SETPOS
+        let Some(chat) = chat else { return; };
+        for slot in 0..6 {
+            for base in [FIRST_OPEN, FIRST_GET, FIRST_DETAILS, FIRST_UPDATE, 200, 210, 220] {
+                show(hwnd, base + slot, false);
+            }
+        }
+        show(hwnd, 1010, false);
+        let output = format!("{} · {}\r\n\r\n{}", chat.project, chat.folder.display(),
+            chat.output.replace('\n', "\r\n"));
+        label(hwnd, ID_CODEX_OUTPUT, &output);
+        const EM_SETSEL: u32 = 0x00b1;
+        const EM_SCROLLCARET: u32 = 0x00b7;
+        unsafe {
+            let end = output.encode_utf16().count();
+            SendMessageW(ctrl(hwnd, ID_CODEX_OUTPUT), EM_SETSEL, end, end as isize);
+            SendMessageW(ctrl(hwnd, ID_CODEX_OUTPUT), EM_SCROLLCARET, 0, 0);
+        }
+    }
+
+    fn setup_steps(&self, hwnd: Handle) -> [bool; 5] {
+        let signed = self.device.as_ref().is_some_and(|device| device.active()) && self.verified;
+        let project = self.selected_project(hwnd).filter(|project| {
+            self.approved && ["read", "write", "infer"].iter().all(|permission| project.permissions.contains(*permission))
+        });
+        [signed, self.components_ready, project.is_some(),
+            project.as_ref().is_some_and(|project| self.folder_for(&project.id).is_some()),
+            self.codex_chat.is_some()]
+    }
+
+    fn install_codex(&mut self, hwnd: Handle) {
+        if self.installing_components || self.codex_open { return; }
+        self.installing_components = true;
+        self.component_progress = "Checking Codex CLI requirements…".into();
+        self.redraw(hwnd);
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let result = crate::components::install_codex_cli(|progress| {
+                let _ = tx.send(Event::ComponentProgress(crate::onboarding_ui::component_progress(progress)));
+            });
+            let _ = tx.send(Event::ComponentsFinished(result));
+        });
+    }
+
     fn open_codex(&mut self, hwnd: Handle) {
         let access = crate::stock_codex::device_access(self.device.as_deref());
-        if access != crate::stock_codex::Access::WindowsReady {
+        if access != crate::stock_codex::Access::Ready {
             self.status(hwnd, access.message());
             return;
         }
-        if self.codex_open || self.editor_open {
-            self.status(hwnd, "Close the open coding app before opening another.");
-            return;
-        }
+        if self.codex_open || self.editor_open || self.installing_components { return; }
         let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
-        let Some(project) = self.selected_project(hwnd) else {
-            self.status(hwnd, "Choose an approved workspace first.");
+        let Some(project) = self.selected_project(hwnd).filter(|project| {
+            ["read", "write", "infer"].iter().all(|permission| project.permissions.contains(*permission))
+        }) else {
+            self.status(hwnd, "Choose an approved coding workspace. Ask your pilot administrator if none are listed.");
             return;
         };
         let Some(folder) = self.folder_for(&project.id)
@@ -1062,18 +1158,47 @@ Publisher
             self.status(hwnd, "Choose the local folder for this workspace first.");
             return;
         };
-        let disclosure = match device.role() {
-            Role::Staff => "Open Codex CLI in this local folder and allow the Classroom gateway to send prompts and selected tool outputs to hosted Claude? Your files stay local unless you explicitly stage them.",
-            Role::Student => "Open Codex CLI in this local folder? The private TTA VPS model receives prompts and selected tool output. It does not use a hosted provider. Project files are staged only when you explicitly choose to stage them.",
-        };
-        if ask(hwnd, "Open stock Codex CLI", disclosure, 0x124) != 6 {
+        if self.codex_chat.as_ref().is_some_and(|chat| chat.project == project.id && chat.folder == folder) {
+            self.status(hwnd, "Your coding session is open below.");
             return;
         }
+        if !crate::components::codex_cli_available() {
+            self.status(hwnd, "Codex CLI setup is incomplete. Choose Install / update Codex CLI.");
+            return;
+        }
+        let disclosure = match device.role() {
+            Role::Staff => "Allow the scoped TTA gateway to send your prompts and relevant tool output to hosted Claude for this session? Project files are staged only when you explicitly choose to stage them.",
+            Role::Student => "The private TTA VPS model receives your prompts and relevant tool output. Project files are staged only when you explicitly choose to stage them.",
+        };
+        if ask(hwnd, "Open Codex with TTA AI", disclosure, 0x124) != 6 { return; }
+        self.folder = Some((project.id.clone(), folder.clone()));
+        self.show_folder(hwnd);
+        self.codex_chat = Some(CodexChat {
+            project: project.id, folder, session: None, output: String::new(),
+            sent_prompt: String::new(), restore_prompt: None,
+        });
+        self.status(hwnd, "Your local coding session is open. Classroom checks model access when you send.");
+    }
+
+    fn coding_prompt(&mut self, hwnd: Handle, prompt: String) {
+        let prompt = prompt.trim();
+        if self.codex_open || self.editor_open || self.installing_components
+            || prompt.is_empty() || prompt.len() > crate::onboarding_ui::MAX_PROMPT_BYTES { return; }
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
+        let Some(chat) = self.codex_chat.as_mut() else { return; };
+        chat.sent_prompt = prompt.to_owned();
+        chat.restore_prompt = None;
+        crate::onboarding_ui::append(&mut chat.output, &format!("You: {prompt}"));
+        let (project, folder, session) = (chat.project.clone(), chat.folder.clone(), chat.session.clone());
         self.codex_open = true;
-        self.status(hwnd, "Checking the scoped Codex CLI session and Classroom gateway…");
+        self.status(hwnd, "Codex is working in your selected local folder…");
         let tx = self.sender.clone();
+        let prompt = prompt.to_owned();
         thread::spawn(move || {
-            let result = crate::stock_codex::windows_launch(&device, &project.id, &folder);
+            let result = crate::stock_codex::run_turn(
+                &device, &project, &folder, &prompt, session.as_deref(), device.role() == Role::Staff,
+                |event| { let _ = tx.send(Event::CodexEvent(event)); },
+            );
             let _ = tx.send(Event::CodexFinished(result));
         });
     }
@@ -1098,7 +1223,10 @@ Publisher
                 _ => enabled && approved,
             };
             (action, allowed)
-        }).chain([("changelog", true), ("help", true)]).collect::<std::collections::BTreeMap<_, _>>();
+        }).chain([("changelog", true), ("help", true),
+            ("install-codex", !self.installing_components && !self.codex_open),
+            ("close-codex", !self.codex_open && self.codex_chat.is_some()),
+        ]).collect::<std::collections::BTreeMap<_, _>>();
         let apps = if approved {
             self.entries.iter().map(|(app, status)| {
                 let key = library::app_icon_key(app);
@@ -1127,7 +1255,11 @@ Publisher
             format!("{role} · {}", if device.remembered() { "Private PC" } else { "Shared session" })
         });
         let can_review_stage = approved && selected.as_ref().is_some_and(|project| project.permissions.contains("write"));
+        let setup = self.setup_steps(hwnd);
         let state = serde_json::json!({
+            "setup": crate::onboarding_ui::SETUP_LABELS.into_iter().zip(setup)
+                .map(|(name, complete)| serde_json::json!({"name": name, "complete": complete})).collect::<Vec<_>>(),
+            "setupNext": crate::onboarding_ui::setup_next(setup),
             "version": crate::VERSION, "signedIn": self.device.is_some(), "sharedOnly": self.shared_only,
             "status": control_text(hwnd, 1004), "account": if signed { control_text(hwnd, 1000) } else { "Signed out".into() },
             "accountName": if account.is_some() { account_name.or(role) } else { None }, "accountMode": account_mode,
@@ -1137,6 +1269,11 @@ Publisher
             "apps": apps, "controls": controls, "canApps": can_apps, "installing": self.installing,
             "projects": projects, "selectedProject": if approved { selected.map(|project| project.id) } else { None },
             "models": models, "selectedModel": selected_model, "canSelectProject": can_apps,
+            "componentProgress": self.component_progress,
+            "codex": if approved { self.codex_chat.as_ref().map(|chat| serde_json::json!({
+                "folder": chat.folder.display().to_string(), "output": chat.output, "running": self.codex_open,
+                "restorePrompt": chat.restore_prompt,
+            })) } else { None },
             "canSelectModel": can_apps && !self.loading_models && !self.hosted_models.is_empty(),
         });
         web.render(&state);
@@ -1170,6 +1307,7 @@ Publisher
                 }
                 SignOut => self.sign_out(hwnd),
                 Refresh if self.installing.is_none() && self.device.is_some() => self.load_catalogue(hwnd),
+                InstallCodex => self.install_codex(hwnd),
                 _ if !self.verified || !self.approved || !self.device.as_ref().is_some_and(|device| device.active()) => {}
                 Project(id) => {
                     let position = if id.is_empty() {
@@ -1195,6 +1333,8 @@ Publisher
                 Stage => self.review_stage(hwnd),
                 Workspace => self.open_workspace(hwnd),
                 Codex => self.open_codex(hwnd),
+                CodingPrompt(prompt) => self.coding_prompt(hwnd, prompt),
+                CloseCodex if !self.codex_open => self.codex_chat = None,
                 Opencode if !self.editor_open && !self.codex_open && self.selected_project(hwnd).is_some() => {
                     if let Some((app, _)) = self.entries.iter().find(|(app, _)| app.id == "opencode").cloned() {
                         self.start_action(hwnd, app, AppAction::Coding);
@@ -1339,14 +1479,41 @@ Publisher
                         AppAction::Update => self.status(hwnd, "A newer version could not be verified. Use Open for your installed app."),
                     }
                 }
+                Event::CodexEvent(event) => {
+                    if let Some(chat) = &mut self.codex_chat {
+                        crate::onboarding_ui::append_coding_event(&mut chat.output, event);
+                    }
+                }
                 Event::CodexFinished(result) => {
                     self.codex_open = false;
-                    if !self.busy {
+                    if let Some(chat) = &mut self.codex_chat {
                         match result {
-                            Ok(()) => self.status(hwnd, "Codex closed. Your project is still in its local folder."),
-                            Err(error) => self.status(hwnd, &error),
+                            Ok(session) => {
+                                chat.session = Some(session);
+                                chat.sent_prompt.clear();
+                                self.status(hwnd, "Codex finished. Project files remain in your local folder.");
+                            }
+                            Err(error) => {
+                                crate::onboarding_ui::append(&mut chat.output, &error);
+                                chat.restore_prompt = Some(std::mem::take(&mut chat.sent_prompt));
+                                if let Some(prompt) = &chat.restore_prompt { label(hwnd, ID_CODEX_PROMPT, prompt); }
+                                self.status(hwnd, "Codex stopped. Check the message in your coding session.");
+                            }
                         }
                     }
+                }
+                Event::ComponentProgress(progress) => {
+                    self.component_progress = progress;
+                    if self.web.is_none() { self.status(hwnd, &self.component_progress); }
+                }
+                Event::ComponentsFinished(result) => {
+                    self.installing_components = false;
+                    self.components_ready = crate::components::codex_cli_available();
+                    self.component_progress = match result {
+                        Ok(_) => "Codex CLI is ready.".into(),
+                        Err(error) => format!("{error} Choose Install / update Codex CLI to retry."),
+                    };
+                    self.status(hwnd, &self.component_progress);
                 }
                 Event::ModelOptions(_, id, result) => {
                     self.loading_models = false;
@@ -1622,8 +1789,18 @@ fn populate(hwnd: Handle) {
     child(hwnd, "STATIC", "Search apps", 1008, 259, 246, 88, 24, 0);
     child(hwnd, "EDIT", "", ID_SEARCH, 350, 243, 329, 29, WS_TABSTOP | 0x00800000 | 0x80);
     child(hwnd, "STATIC", "", 1009, 24, 283, 450, 25, 0);
-    child(hwnd, "BUTTON", "Open Codex CLI…", ID_CODEX_ACCESS, 695, 275, 179, 28, WS_TABSTOP);
+    child(hwnd, "BUTTON", "Open Codex with TTA AI", ID_CODEX_ACCESS, 695, 275, 179, 28, WS_TABSTOP);
+    child(hwnd, "BUTTON", "Install / update Codex CLI", ID_INSTALL_CODEX, 462, 610, 274, 28, WS_TABSTOP);
+    child(hwnd, "msctls_progress32", "", ID_SETUP_BAR, 25, 640, 205, 12, 0);
+    child(hwnd, "STATIC", "", ID_SETUP_COUNT, 246, 640, 620, 18, 0);
+    unsafe { SendMessageW(ctrl(hwnd, ID_SETUP_BAR), 0x0406, 0, 5); } // PBM_SETRANGE32
     child(hwnd, "STATIC", "", 1010, 24, 340, 850, 30, 0);
+    child(hwnd, "EDIT", "", ID_CODEX_OUTPUT, 24, 308, 850, 208,
+        WS_TABSTOP | 0x00800000 | 0x00200000 | 0x0800 | 0x0040 | 0x0004);
+    child(hwnd, "EDIT", "", ID_CODEX_PROMPT, 24, 527, 850, 40,
+        WS_TABSTOP | 0x00800000 | 0x0004);
+    child(hwnd, "BUTTON", "Send to Codex", ID_CODEX_SEND, 745, 575, 129, 28, WS_TABSTOP);
+    child(hwnd, "BUTTON", "Close coding session", ID_CODEX_CLOSE, 24, 575, 155, 28, WS_TABSTOP);
     child(hwnd, "BUTTON", "OpenCode workspace…", ID_CODING, 695, 243, 179, 29, WS_TABSTOP);
     for slot in 0..6u16 {
         let x = 24 + 289 * i32::from(slot % 3);
@@ -1822,7 +1999,23 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                             model.load_models(hwnd);
                         },
                         ID_WORKSPACE=>model.open_workspace(hwnd),
-                        ID_CODEX_ACCESS=>model.open_codex(hwnd),
+                        ID_CODEX_ACCESS=>{ model.open_codex(hwnd); model.redraw(hwnd); },
+                        ID_INSTALL_CODEX=>model.install_codex(hwnd),
+                        ID_CODEX_SEND => {
+                            let prompt = control_text(hwnd, ID_CODEX_PROMPT);
+                            if prompt.trim().len() > crate::onboarding_ui::MAX_PROMPT_BYTES {
+                                model.status(hwnd, "Use a shorter prompt, up to 900 bytes.");
+                            } else {
+                                model.coding_prompt(hwnd, prompt);
+                                if model.codex_open { label(hwnd, ID_CODEX_PROMPT, ""); }
+                            }
+                            model.redraw(hwnd);
+                        }
+                        ID_CODEX_CLOSE if !model.codex_open => {
+                            model.codex_chat = None;
+                            label(hwnd, ID_CODEX_PROMPT, "");
+                            model.redraw(hwnd);
+                        }
                         ID_CODING=>if let Some((app,_))=model.entries.iter().find(|(app,_)| app.id == "opencode").cloned() {
                             model.start_action(hwnd,app,AppAction::Coding);
                         },
@@ -2000,6 +2193,10 @@ pub fn run() -> ResultText {
     let shared_only = smoke || std::env::args_os().any(|arg| arg == "--shared");
     GUI.with(|cell| *cell.borrow_mut() = Some(Window::new(shared_only, smoke)));
     unsafe {
+        InitCommonControlsEx(&CommonControls {
+            size: size_of::<CommonControls>() as u32,
+            classes: 0x20, // ICC_PROGRESS_CLASS
+        });
         let initialized = CoInitializeEx(null_mut(), 2) >= 0;
         let result: ResultText = (|| {
             let instance = GetModuleHandleW(null());

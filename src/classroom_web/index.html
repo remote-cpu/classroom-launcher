@@ -40,8 +40,10 @@
         <button type="button" data-command="sign-out">Sign out / switch account</button>
       </section>
       <section class="rail-section projects" aria-labelledby="projects-title">
-        <h2 class="overline" id="projects-title">Projects</h2>
-        <button type="button" data-panel="coding">Coding workspace…</button>
+        <h2 class="overline" id="projects-title">Codex in Classroom</h2>
+        <progress id="setup-bar" max="5" value="0" aria-label="Coding setup progress"></progress>
+        <p class="small" id="setup-count" aria-live="polite"></p>
+        <button type="button" data-panel="coding">Coding setup…</button>
         <button type="button" data-command="workspace">Open pilot workspace</button>
         <button type="button" data-command="stage">Review VPS staging</button>
       </section>
@@ -72,19 +74,39 @@
       </section>
       <section id="coding" aria-labelledby="coding-title" hidden>
         <button class="back" type="button" data-panel="back">← Back to apps</button>
-        <h1 id="coding-title">Coding workspace</h1>
+        <h1 id="coding-title">Codex in Classroom</h1>
+        <ol id="coding-steps" class="coding-checklist"></ol>
+        <p id="setup-next" class="muted"></p>
+        <button type="button" data-command="install-codex">Install / update Codex CLI</button>
+        <p id="components-progress" class="muted" role="status" aria-live="polite"></p>
         <p class="muted">Choose the local folder your coding app can use. Files stay there until you explicitly stage them.</p>
         <div class="detail-card coding-card">
           <label for="project">Approved workspace</label><select id="project"></select>
-          <label for="model">OpenCode model</label><select id="model"></select>
           <button type="button" data-command="folder">Choose local folder…</button>
           <p id="folder" class="folder muted"></p>
           <div class="actions">
-            <button type="button" class="primary" data-command="opencode">OpenCode workspace…</button>
-            <button type="button" data-command="codex">Open Codex CLI…</button>
+            <button type="button" class="primary" data-command="codex">Open Codex with TTA AI</button>
             <button type="button" data-command="stage">Stage selected folder…</button>
             <button type="button" data-command="workspace">Open pilot workspace</button>
           </div>
+          <details id="opencode-fallback" class="coding-fallback">
+            <summary>OpenCode fallback</summary>
+            <label for="model">OpenCode model</label><select id="model"></select>
+            <button type="button" data-command="opencode">OpenCode workspace…</button>
+          </details>
+          <section id="codex-chat" class="detail-card" aria-labelledby="codex-chat-title" hidden>
+            <h2 id="codex-chat-title">Codex with TTA AI</h2>
+            <p id="codex-chat-folder" class="folder muted"></p>
+            <pre id="codex-output" tabindex="0" role="log" aria-live="polite"></pre>
+            <form id="codex-form">
+              <label for="codex-prompt">Ask Codex to edit or test your project</label>
+              <textarea id="codex-prompt" rows="3" maxlength="900" required></textarea>
+              <div class="actions">
+                <button type="submit" class="primary" id="codex-send">Send</button>
+                <button type="button" data-command="close-codex">Close coding session</button>
+              </div>
+            </form>
+          </section>
         </div>
       </section>
       <p id="signed-status" class="shell-status" role="status" aria-live="polite"></p>

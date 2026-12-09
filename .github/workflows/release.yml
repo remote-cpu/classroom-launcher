@@ -5,27 +5,31 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
 # Tag-push and manual runs share the same publication lane.
 concurrency:
-  group: native-classroom-release
+  group: native-classroom-${{ github.event.pull_request.number || 'release' }}
   cancel-in-progress: false
 
 jobs:
   source:
-    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check version, notes, and tracked release inputs
+      - name: Validate release ref and version
+        if: github.event_name != 'pull_request'
+        run: python3 ci/publish.py
+      - name: Check tracked release inputs
         run: |
-          python3 ci/publish.py
           python3 -B -m unittest discover --start-directory ci --pattern test_publish.py
           python3 ci/package.py source --ref HEAD --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -84,6 +88,7 @@ jobs:
           $env:RC = $rc
           rustup toolchain install "$env:RUST_VERSION" --profile minimal --target "$env:RUST_TARGET"
           cargo "+$env:RUST_VERSION" test --locked --target "$env:RUST_TARGET"
+          python ci/check_codex_onboarding.py "$env:RUST_TARGET"
           cargo "+$env:RUST_VERSION" build --locked --release --target "$env:RUST_TARGET"
           python ci/package.py windows --binary "target/$env:RUST_TARGET/release/tta-classroom.exe" --arch "$env:PACKAGE_ARCH" --out dist --smoke
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -113,6 +118,7 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal \
             --target x86_64-apple-darwin --target aarch64-apple-darwin
           cargo "+$RUST_VERSION" test --locked --target aarch64-apple-darwin
+          python3 ci/check_codex_onboarding.py aarch64-apple-darwin
           cargo "+$RUST_VERSION" build --locked --release --target x86_64-apple-darwin
           cargo "+$RUST_VERSION" build --locked --release --target aarch64-apple-darwin
           python3 ci/package.py macos \
@@ -150,6 +156,7 @@ jobs:
           python3 ci/package.py check-macos --archive "${archives[0]}" --smoke
 
   publish:
+    if: github.event_name != 'pull_request'
     needs: [source, windows, macos, macos-intel]
     runs-on: ubuntu-24.04
     timeout-minutes: 15

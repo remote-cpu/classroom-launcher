@@ -1,4 +1,8 @@
-# Stock Codex CLI on Windows
+# Classroom Codex setup
+
+For Classroom 0.1.7, use the [in-app setup and first project](../README.md#one-download-pilot-017) on Windows and Mac.
+
+## Archived 0.1.6 Windows CLI pilot
 
 Use a private Windows account and remember your own enrolled Classroom Google sign-in. Classroom checks your own staging project for read, edit and inference permission each time you launch. A missing grant or unavailable model stops the launch. OpenCode remains available for the projects you are already allowed to use.
 

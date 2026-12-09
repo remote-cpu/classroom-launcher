@@ -118,3 +118,15 @@ input[type="search"] { min-height:29px; border-color:#827d72; border-radius:18px
   #details { position:static; min-height:0; }
   .classroom nav { flex-wrap:wrap; }
 }
+
+#codex-chat[hidden] { display: none; }
+#codex-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18rem; overflow: auto; }
+#codex-prompt { display: block; box-sizing: border-box; width: 100%; margin: .5rem 0; padding: .6rem; font: inherit; }
+
+#setup-bar { width: 100%; accent-color: #4f8da3; }
+.coding-checklist { display: flex; flex-wrap: wrap; gap: .55rem 1.65rem; padding-left: 1.4rem; }
+
+.coding-fallback { margin: .7rem 0; }
+.coding-fallback summary { cursor: pointer; font-weight: 650; }
+.coding-fallback label { display: block; margin-top: .6rem; }
+.coding-fallback button { margin-top: .5rem; }

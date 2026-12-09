@@ -4,11 +4,14 @@ mod app_icons;
 mod browser_check;
 mod checkout;
 mod coding;
+mod components;
 mod device;
 mod identity;
 mod library;
 mod next_build;
 mod personal_library;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod onboarding_ui;
 mod stock_codex;
 #[cfg(target_os = "macos")]
 mod mac_ui;
@@ -18,7 +21,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "Windows students with an approved project can open the stock Codex CLI with the private TTA VPS model. Staff keep their existing Claude route.";
+pub const CHANGELOG: &str = "Staff and students can install the Codex CLI and code from Classroom in an approved local project folder. Existing workspace permissions and model limits apply.";
 
 fn main() {
     #[cfg(target_os = "windows")]
