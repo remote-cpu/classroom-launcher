@@ -11,6 +11,8 @@ Use an approved Windows 10 or 11 test PC and record its architecture, OS build, 
 
 Using an isolated catalogue, have its owner add a seventh title. Confirm that both a student and a staff account see it in TTA Store. Start with a fresh personal Library, add an installed app, then switch accounts and confirm the second seat has its own Library. Only the catalogue owner should be able to rename, hide or remove the seventh title.
 
+For the one-link check, paste `https://www.freecad.org/` in **Add an app by link**. The preview should show FreeCAD, its registry description, the supported Mac package and the publisher-page option on Windows. Publish in the disposable catalogue and refresh the Store for both roles. Verify the same app appears for each. Disable and remove the fixture after the check. Also try an unrecognized product page and confirm the owner can review it for manual setup.
+
 ## Installed apps and setup
 
 Use an authorized installed copy of each app. Verify the path shown on the **Open** confirmation. Try a trusted default install and a machine where the app appears only via App Paths or an absolute PATH directory. Cancel the selection dialog once. Test a harmless wrong executable posing as OpenCode and confirm it can’t launch. Use disposable folders and keep existing application settings intact.

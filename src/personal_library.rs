@@ -155,7 +155,7 @@ mod tests {
 
     fn app() -> Listing {
         Listing { id: "custom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), title: "Fixture editor".into(),
-            description: String::new(), publisher_url: "https://example.org/app".into(), windows_version: None, macos_version: None }
+            description: String::new(), publisher_url: "https://example.org/app".into(), windows_version: None, macos_version: None, macos_cask_token: None }
     }
 
     #[test]

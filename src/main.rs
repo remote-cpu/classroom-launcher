@@ -9,6 +9,7 @@ mod identity;
 mod library;
 mod next_build;
 mod personal_library;
+mod stock_codex;
 #[cfg(target_os = "macos")]
 mod mac_ui;
 #[cfg(target_os = "macos")]
@@ -17,7 +18,7 @@ mod mac_keychain;
 mod windows_ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CHANGELOG: &str = "Browse TTA Store, keep your installed apps in Library, and open your coding workspace from OpenCode.";
+pub const CHANGELOG: &str = "Publish an app by its official link. Open a local project in your configured Codex profile, or return to an OpenCode workspace.";
 
 fn main() {
     #[cfg(target_os = "windows")]

@@ -5537,3 +5537,11 @@ Classroom application icons identify their respective products. The OpenCode, Ar
 Blender and Processing icons come from the publishers' application bundles. Visual
 Studio Code's icon is from https://code.visualstudio.com/brand and Godot's icon is
 from https://godotengine.org/press/. Product names and marks belong to their owners.
+
+The Codex product icon is from the installed OpenAI application bundle. The Krita
+icon is from KDE/Krita, krita/pics/branding/default. The Inkscape icon is from
+media.inkscape.org/static/images/inkscape-favicon.png. The Wilber artwork is from
+www.gimp.org/images/frontpage/wilber-big.png; see https://www.gimp.org/about/linking.html
+for attribution. Wilber by Aryeom Han is licensed under CC BY-SA 4.0
+(https://creativecommons.org/licenses/by-sa/4.0/). The resized Wilber files retain
+that license. Icons are resized for display.

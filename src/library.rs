@@ -12,6 +12,7 @@ use std::{
 };
 
 const CATALOG: &str = "https://pilot.thetechacademy.net/ct183/classroom/library.json";
+const CURATED_CATALOG: &str = "https://pilot.thetechacademy.net/ct183/classroom/library-v4.json";
 const VERSIONED_CATALOG: &str = "https://pilot.thetechacademy.net/ct183/classroom/library-v3.json";
 const MAX_CATALOG: u64 = 32_768;
 #[cfg(any(windows, test))]
@@ -135,6 +136,45 @@ const BUILT_INS: &[BuiltIn] = &[
     },
 ];
 
+const CURATED_ADDITIONS: &[BuiltIn] = &[
+    BuiltIn {
+        id: "krita",
+        title: "Krita",
+        description: "Draw and paint digitally",
+        publisher_url: "https://krita.org/en/download/",
+        winget: Some("KDE.Krita"),
+        names: &["krita.exe"],
+        directories: &["Krita (x64)/bin", "Krita (x64)", "Krita/bin", "Krita", "Programs/Krita/bin"],
+    },
+    BuiltIn {
+        id: "gimp",
+        title: "GIMP",
+        description: "Edit photographs and images",
+        publisher_url: "https://www.gimp.org/downloads/",
+        winget: Some("GIMP.GIMP.3"),
+        names: &["gimp.exe", "gimp-3.0.exe", "gimp-2.10.exe"],
+        directories: &["GIMP 3/bin", "GIMP 2/bin", "GIMP/bin", "Programs/GIMP 3/bin"],
+    },
+    BuiltIn {
+        id: "codex",
+        title: "Codex",
+        description: "Develop and test coding projects with OpenAI Codex",
+        publisher_url: "https://openai.com/codex/",
+        winget: None,
+        names: &["Codex.exe", "ChatGPT.exe"],
+        directories: &[],
+    },
+    BuiltIn {
+        id: "inkscape",
+        title: "Inkscape",
+        description: "Create vector graphics",
+        publisher_url: "https://inkscape.org/release/",
+        winget: Some("Inkscape.Inkscape"),
+        names: &["inkscape.exe"],
+        directories: &["Inkscape/bin", "Inkscape", "Programs/Inkscape/bin"],
+    },
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
     pub id: String,
@@ -143,6 +183,7 @@ pub struct Listing {
     pub publisher_url: String,
     pub windows_version: Option<String>,
     pub macos_version: Option<String>,
+    pub macos_cask_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,10 +202,55 @@ struct WireApp {
     enabled: bool,
     windows_version: Option<String>,
     macos_version: Option<String>,
+    macos_cask_token: Option<String>,
+    metadata_source: Option<String>,
+    description: Option<String>,
+    #[serde(rename = "icon_key")]
+    _icon_key: Option<String>,
+    #[serde(rename = "windows_package_id")]
+    _windows_package_id: Option<String>,
 }
 
 fn builtin(id: &str) -> Option<&'static BuiltIn> {
     BUILT_INS.iter().find(|app| app.id == id)
+}
+
+fn curated_identity(publisher_url: &str) -> Option<&'static str> {
+    // Exact reviewed websites. A host alone can have unrelated projects, and
+    // arbitrary paths, redirects or catalogue hints do not select installers.
+    Some(match publisher_url.trim_end_matches('/') {
+        "https://opencode.ai" | "https://opencode.ai/download"
+        | "https://github.com/anomalyco/opencode/releases"
+        | "https://github.com/anomalyco/opencode/releases/tag/v2.4.6" => "opencode",
+        "https://code.visualstudio.com" | "https://code.visualstudio.com/download" => "vscode",
+        "https://blender.org" | "https://www.blender.org"
+        | "https://blender.org/download" | "https://www.blender.org/download" => "blender",
+        "https://arduino.cc/en/software" | "https://www.arduino.cc/en/software" => "arduino",
+        "https://processing.org" | "https://processing.org/download" => "processing",
+        "https://godotengine.org" | "https://godotengine.org/download"
+        | "https://godotengine.org/download/windows" | "https://godotengine.org/download/macos" => "godot",
+        "https://krita.org" | "https://www.krita.org"
+        | "https://krita.org/en" | "https://www.krita.org/en"
+        | "https://krita.org/en/download" | "https://www.krita.org/en/download" => "krita",
+        "https://gimp.org/downloads" | "https://www.gimp.org/downloads" => "gimp",
+        "https://inkscape.org/release" | "https://www.inkscape.org/release" => "inkscape",
+        "https://openai.com/codex" | "https://developers.openai.com/codex/app" => "codex",
+        _ => return None,
+    })
+}
+
+fn known_app(app: &Listing) -> Option<&'static BuiltIn> {
+    builtin(&app.id).or_else(|| {
+        let legacy_codex = app.title.eq_ignore_ascii_case("Codex")
+            && app.publisher_url.trim_end_matches('/') == "https://chatgpt.com/download";
+        let id = if legacy_codex { "codex" } else { curated_identity(&app.publisher_url)? };
+        CURATED_ADDITIONS.iter().find(|candidate| candidate.id == id)
+    })
+}
+
+/// Resolve known art from the actual local catalogue identity, never an icon URL.
+pub fn app_icon_key(app: &Listing) -> &str {
+    known_app(app).map_or(app.id.as_str(), |known| known.id)
 }
 
 fn listing(app: &BuiltIn, title: &str) -> Listing {
@@ -175,6 +261,7 @@ fn listing(app: &BuiltIn, title: &str) -> Listing {
         publisher_url: app.publisher_url.into(),
         windows_version: None,
         macos_version: None,
+        macos_cask_token: None,
     }
 }
 
@@ -279,6 +366,13 @@ fn valid_title(title: &str) -> bool {
         })
 }
 
+fn safe_cask_token(token: &str) -> bool {
+    (1..=48).contains(&token.len())
+        && token.as_bytes().first().is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        && token.bytes().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+        && !token.ends_with('-')
+}
+
 fn parse_catalog(raw: &[u8], version: u8) -> Result<Vec<Listing>, String> {
     if raw.len() as u64 > MAX_CATALOG {
         return Err("The school app catalogue exceeded its size limit.".into());
@@ -289,7 +383,7 @@ fn parse_catalog(raw: &[u8], version: u8) -> Result<Vec<Listing>, String> {
         return Err("The school app catalogue has an unsupported format.".into());
     }
     let mut seen = std::collections::HashSet::new();
-    let mut result = Vec::new();
+    let mut candidates = Vec::new();
     for app in doc.apps {
         if !seen.insert(app.id.clone()) || !valid_title(&app.title) {
             return Err("The school app catalogue has an invalid entry.".into());
@@ -316,6 +410,7 @@ fn parse_catalog(raw: &[u8], version: u8) -> Result<Vec<Listing>, String> {
                 publisher_url: app.publisher_url,
                 windows_version: None,
                 macos_version: None,
+                macos_cask_token: None,
             }
         };
         if let Some(version) = &app.windows_version {
@@ -326,13 +421,37 @@ fn parse_catalog(raw: &[u8], version: u8) -> Result<Vec<Listing>, String> {
         }
         entry.windows_version = app.windows_version;
         entry.macos_version = app.macos_version;
-        if app.enabled {
-            result.push(entry);
+        if version == 4 {
+            if let Some(description) = app.description.filter(|description|
+                !description.is_empty() && description.chars().count() <= 200 && description.trim() == description
+                && !description.chars().any(|ch| ch.is_control()
+                    || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
+                    '\u{2060}'..='\u{206f}' | '\u{feff}'))) {
+                entry.description = description;
+            }
+            if app.metadata_source.as_deref() == Some("homebrew") {
+                entry.macos_cask_token = app.macos_cask_token.filter(|token| safe_cask_token(token));
+            }
+        }
+        if app.enabled && (builtin(&entry.id).is_some() ||
+            curated_identity(&entry.publisher_url).and_then(builtin).is_none()) {
+            candidates.push(entry);
         }
     }
-    if version == 2 && BUILT_INS.iter().any(|app| !seen.contains(app.id)) {
+    if BUILT_INS.iter().any(|app| !seen.contains(app.id)) {
         return Err("The school app catalogue is incomplete.".into());
     }
+    let mut selected = std::collections::HashMap::new();
+    for app in &candidates {
+        if builtin(&app.id).is_none() {
+            if let Some(known) = known_app(app) {
+                selected.entry(known.id).and_modify(|id: &mut &str| *id = (*id).min(&app.id)).or_insert(&app.id);
+            }
+        }
+    }
+    let result = candidates.iter().filter(|app| {
+        known_app(app).is_none_or(|known| selected.get(known.id).is_none_or(|id| *id == app.id))
+    }).cloned().collect();
     Ok(result)
 }
 
@@ -360,6 +479,7 @@ fn fetch_catalog(url: &str, version: u8) -> Result<Vec<Listing>, String> {
         Ok(response) => response,
         // The original staff catalogue stays authoritative when the optional
         // versioned public route has not been installed on this server.
+        Err(ureq::Error::Status(404, _)) if url == CURATED_CATALOG => return fetch_catalog(VERSIONED_CATALOG, 3),
         Err(ureq::Error::Status(404, _)) if url == VERSIONED_CATALOG => return entries(),
         Err(_) => return Err("The school app catalogue is temporarily unavailable.".into()),
     };
@@ -380,7 +500,7 @@ fn fetch_catalog(url: &str, version: u8) -> Result<Vec<Listing>, String> {
 }
 
 pub fn store_entries(device: &crate::identity::NativeDevice) -> Result<Vec<Listing>, String> {
-    store_entries_with(device, || fetch_catalog(VERSIONED_CATALOG, 3))
+    store_entries_with(device, || fetch_catalog(CURATED_CATALOG, 4))
 }
 
 fn store_entries_with(device: &crate::identity::NativeDevice,
@@ -407,6 +527,7 @@ pub fn preview_entries() -> Vec<Listing> {
         publisher_url: "https://krita.org/en/".into(),
         windows_version: None,
         macos_version: None,
+        macos_cask_token: None,
     });
     entries
 }
@@ -458,13 +579,7 @@ fn installed_version(path: &Path) -> Option<String> {
     let value = windows::version_fields(path).map(|(_, version)| version)
         .or_else(|| windows::fixed_product_version(path))?;
     #[cfg(target_os = "macos")]
-    let value = {
-        let output = Command::new("/usr/bin/plutil")
-            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "--"])
-            .arg(path.join("Contents/Info.plist")).output().ok()?;
-        if !output.status.success() { return None; }
-        String::from_utf8(output.stdout).ok()?.trim().to_owned()
-    };
+    let value = bundle_property(path, "CFBundleShortVersionString")?;
     #[cfg(not(any(windows, target_os = "macos")))]
     let value = { let _ = path; String::new() };
     parse_version(&value).map(|_| value)
@@ -475,7 +590,7 @@ fn name_matches(app: &Listing, path: &Path) -> bool {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    match builtin(&app.id) {
+    match known_app(app) {
         Some(built_in) => {
             built_in
                 .names
@@ -958,27 +1073,66 @@ pub fn safe_executable(app: &Listing, path: &Path) -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
+fn bundle_identifiers(id: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    Some(match id {
+        "opencode" => (&["OpenCode.app"], &["ai.opencode.desktop"]),
+        "vscode" => (&["Visual Studio Code.app"], &["com.microsoft.VSCode"]),
+        "blender" => (&["Blender.app"], &["org.blenderfoundation.blender"]),
+        "arduino" => (&["Arduino IDE.app", "Arduino.app"], &["cc.arduino.IDE2", "cc.arduino.Arduino"]),
+        "processing" => (&["Processing.app"], &["org.processing.app"]),
+        "godot" => (&["Godot.app"], &["org.godotengine.godot"]),
+        "krita" => (&["Krita.app", "krita.app"], &["org.kde.krita"]),
+        "gimp" => (&["GIMP.app", "GIMP-3.0.app"], &["org.gimp.gimp-3.0", "org.gimp.gimp-2.10"]),
+        "inkscape" => (&["Inkscape.app"], &["org.inkscape.Inkscape"]),
+        "codex" => (&["ChatGPT.app", "Codex.app"], &["com.openai.codex"]),
+        _ => return None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_property(path: &Path, name: &str) -> Option<String> {
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-extract", name, "raw", "-o", "-", "--"])
+        .arg(path.join("Contents/Info.plist")).output().ok()?;
+    if !output.status.success() { return None; }
+    Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn valid_bundle_program(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(executable) = bundle_property(path, "CFBundleExecutable") else { return false; };
+    if executable.is_empty() || executable.contains(['/', '\\', '\0']) || matches!(executable.as_str(), "." | "..") {
+        return false;
+    }
+    let binary = path.join("Contents/MacOS").join(executable);
+    std::fs::symlink_metadata(&binary).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        && !binary.ancestors().any(|part| part.is_symlink())
+}
+
+#[cfg(target_os = "macos")]
 pub fn safe_executable(app: &Listing, path: &Path) -> Result<PathBuf, String> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let expected = match app.id.as_str() {
-        "opencode" => "OpenCode.app",
-        "vscode" => "Visual Studio Code.app",
-        "blender" => "Blender.app",
-        "arduino" => "Arduino IDE.app",
-        "processing" => "Processing.app",
-        "godot" => "Godot.app",
-        _ => name,
-    };
-    if !path.is_absolute()
-        || !name.ends_with(".app")
-        || !name.eq_ignore_ascii_case(expected)
-        || !path.join("Contents/Info.plist").is_file()
-        || path.ancestors().any(|part| part.is_symlink())
-    {
+    if !path.is_absolute() || path.extension().and_then(|s| s.to_str()) != Some("app")
+        || !path.is_dir() || !path.join("Contents/Info.plist").is_file()
+        || path.ancestors().any(|part| part.is_symlink()) {
         return Err("Choose the installed app bundle from this Mac.".into());
+    }
+    if let Some((_, identifiers)) = bundle_identifiers(app_icon_key(app)) {
+        let id = bundle_property(path, "CFBundleIdentifier").ok_or("The app bundle has no identifier.")?;
+        if !identifiers.iter().any(|expected| id.eq_ignore_ascii_case(expected)) {
+            return Err("This app bundle does not match the Store title.".into());
+        }
+        if !valid_bundle_program(path) {
+            return Err("The app bundle is missing its installed executable.".into());
+        }
+        // The combined ChatGPT app has shipped different bundle identities.
+        // Only the actual Codex-capable app, signed by OpenAI, is recognized.
+        if app_icon_key(app) == "codex" {
+            let verified = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", r#"-R=identifier "com.openai.codex" and anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2""#])
+                .arg(path).output().is_ok_and(|result| result.status.success());
+            if !verified { return Err("macOS could not verify the OpenAI application.".into()); }
+        }
     }
     Ok(path.to_path_buf())
 }
@@ -1007,7 +1161,7 @@ fn candidate_children(dir: &Path, app: &Listing) -> Vec<PathBuf> {
 pub fn discover(app: &Listing) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let known = builtin(&app.id)?;
+        let known = known_app(app)?;
         for root in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
             .iter()
             .filter_map(env::var_os)
@@ -1061,23 +1215,26 @@ pub fn discover(app: &Listing) -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let names = [
-            "OpenCode",
-            "Visual Studio Code",
-            "Blender",
-            "Arduino IDE",
-            "Processing",
-            "Godot",
-        ];
-        let index = BUILT_INS.iter().position(|entry| entry.id == app.id)?;
-        let suffix = format!("{}.app", names[index]);
-        let mut candidates = vec![Path::new("/Applications").join(&suffix)];
+        let (names, _) = bundle_identifiers(app_icon_key(app))?;
+        let mut roots = vec![PathBuf::from("/Applications")];
         if let Some(home) = env::var_os("HOME") {
-            candidates.push(Path::new(&home).join("Applications").join(&suffix));
+            roots.push(Path::new(&home).join("Applications"));
         }
-        candidates
-            .into_iter()
-            .find_map(|path| safe_executable(app, &path).ok())
+        for root in roots {
+            for name in names {
+                if let Ok(app) = safe_executable(app, &root.join(name)) { return Some(app); }
+            }
+            if let Ok(children) = std::fs::read_dir(&root) {
+                for child in children.flatten().take(128) {
+                    if !child.file_type().is_ok_and(|item| item.is_dir())
+                        || child.path().extension().is_some() { continue; }
+                    for name in names {
+                        if let Ok(app) = safe_executable(app, &child.path().join(name)) { return Some(app); }
+                    }
+                }
+            }
+        }
+        None
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -1151,7 +1308,7 @@ pub fn update_publisher(app: &Listing) -> &str {
 
 #[cfg(test)]
 fn can_winget(app: &Listing) -> bool {
-    builtin(&app.id).and_then(|item| item.winget).is_some()
+    known_app(app).and_then(|item| item.winget).is_some()
 }
 
 #[cfg(any(windows, test))]
@@ -1184,7 +1341,7 @@ fn winget_outcome(code: Option<i32>) -> InstallerStep {
 fn get_app(app: &Listing) -> InstallerStep {
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
-        let Some(id) = builtin(&app.id).and_then(|item| item.winget) else {
+        let Some(id) = known_app(app).and_then(|item| item.winget) else {
             return InstallerStep::Unavailable;
         };
         let Some(local) = env::var_os("LOCALAPPDATA") else {
@@ -1225,7 +1382,213 @@ fn get_app(app: &Listing) -> InstallerStep {
         }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(target_os = "macos", test))]
+struct MacCask<'a> {
+    token: &'a str,
+    homepage: &'a str,
+    source: Option<&'a str>,
+    minimum: Option<&'a str>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_cask(app: &Listing) -> Option<MacCask<'_>> {
+    let built_in = match app_icon_key(app) {
+        "opencode" => Some(("opencode-desktop", "https://opencode.ai/", "https://opencode.ai/files/bin/", "2.4.5")),
+        "arduino" => Some(("arduino-ide", "https://www.arduino.cc/en/software",
+            "https://github.com/arduino/arduino-ide/releases/download/", "2.3.11")),
+        "vscode" => Some(("visual-studio-code", "https://code.visualstudio.com/",
+            "https://update.code.visualstudio.com/", "1.149.1")),
+        "blender" => Some(("blender", "https://www.blender.org/", "https://download.blender.org/release/", "5.3.0")),
+        _ => None,
+    };
+    if let Some((token, homepage, source, minimum)) = built_in {
+        if app.macos_cask_token.as_deref().is_some_and(|hint| hint != token) { return None; }
+        return Some(MacCask { token, homepage, source: Some(source), minimum: Some(minimum) });
+    }
+    let token = app.macos_cask_token.as_deref().filter(|hint| safe_cask_token(hint))?;
+    if !physical_url(&app.publisher_url) { return None; }
+    Some(MacCask { token, homepage: &app.publisher_url, source: None, minimum: None })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn pinned_hex(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|sha| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn cask_tuple(row: &serde_json::Value) -> Option<(&str, &str, &str)> {
+    Some((row["version"].as_str()?, row["url"].as_str()?, pinned_hex(&row["sha256"])?))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn cask_app_name(row: &serde_json::Value, built_in: bool) -> Option<&str> {
+    let artifacts = row["artifacts"].as_array()?;
+    if !artifacts.iter().all(|item| item.as_object().is_some_and(|item| item.keys().all(|key|
+        matches!(key.as_str(), "app" | "zap" | "uninstall" | "target") || built_in && key == "binary")))
+    {
+        return None;
+    }
+    let mut apps = artifacts.iter().filter(|item| item.get("app").is_some());
+    let item = apps.next()?;
+    let app = item["app"].as_array()?;
+    if app.len() != 1 || apps.next().is_some() { return None; }
+    let name = app[0].as_str().filter(|name| name.ends_with(".app") && (5..=80).contains(&name.len())
+        && !name.starts_with('.') && name.chars().all(|ch| ch.is_ascii_alphanumeric() || " ._+-".contains(ch)))?;
+    if item["target"].as_str().is_some_and(|target|
+        target != format!("/Applications/{name}") && target != format!("$APPDIR/{name}")) {
+        return None;
+    }
+    Some(name)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn core_cask_match(row: &serde_json::Value, cask: &MacCask<'_>) -> bool {
+    row["token"].as_str() == Some(cask.token) && row["tap"].as_str() == Some("homebrew/cask")
+        && row["disabled"].as_bool() == Some(false)
+        && row["depends_on"].as_object().is_none_or(|deps| deps.keys().all(|key| matches!(key.as_str(), "macos" | "arch")))
+        && row["homepage"].as_str().filter(|url| physical_url(url)).is_some_and(|url|
+            url.trim_end_matches('/') == cask.homepage.trim_end_matches('/'))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn release_cask_match(
+    app: &Listing, cask: &MacCask<'_>, official: &serde_json::Value, local: &serde_json::Value,
+) -> Option<String> {
+    if !core_cask_match(official, cask) || !core_cask_match(local, cask) { return None; }
+    let sha = pinned_hex(&official["ruby_source_checksum"]["sha256"])?;
+    if pinned_hex(&local["ruby_source_checksum"]["sha256"])? != sha { return None; }
+    let (version, url, hash) = cask_tuple(local)?;
+    if parse_version(version).is_none() || has_newer(Some(version), cask.minimum)
+        || has_newer(Some(version), app.macos_version.as_deref()) || !url.starts_with("https://")
+        || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        || cask.source.is_some_and(|source| !url.starts_with(source)) {
+        return None;
+    }
+    let name = cask_app_name(local, cask.source.is_some())?;
+    let variants = official["variations"].as_object().into_iter().flatten()
+        .filter(|(platform, _)| !platform.ends_with("_linux")).map(|(_, value)| value);
+    let matches = std::iter::once(official).chain(variants).any(|item| {
+        let expected_version = item["version"].as_str().or_else(|| official["version"].as_str());
+        let expected_url = item["url"].as_str().or_else(|| official["url"].as_str());
+        let expected_hash = pinned_hex(&item["sha256"]).or_else(|| {
+            item.get("sha256").is_none().then(|| pinned_hex(&official["sha256"])).flatten()
+        });
+        let expected_name = if item.get("artifacts").is_some() { cask_app_name(item, cask.source.is_some()) }
+            else { cask_app_name(official, cask.source.is_some()) };
+        expected_version == Some(version) && expected_url == Some(url) && expected_hash == Some(hash)
+            && expected_name == Some(name)
+    });
+    matches.then(|| name.to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn official_cask(cask: &MacCask<'_>) -> Option<serde_json::Value> {
+    let url = format!("https://formulae.brew.sh/api/cask/{}.json", cask.token);
+    let response = trusted_agent(Duration::from_secs(12), 0).ok()?.get(&url)
+        .set("Accept", "application/json").call().ok()?;
+    let mut data = Vec::new();
+    response.into_reader().take(65_537).read_to_end(&mut data).ok()?;
+    if data.len() > 65_536 { return None; }
+    serde_json::from_slice(&data).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn brew_command(runner: &Path) -> Command {
+    let mut command = Command::new(runner);
+    command.env_remove("HOMEBREW_CASK_OPTS")
+        .env_remove("HOMEBREW_NO_INSTALL_FROM_API")
+        .env_remove("HOMEBREW_NO_VERIFY_ATTESTATIONS")
+        .env("HOMEBREW_API_DOMAIN", "https://formulae.brew.sh/api")
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1").env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .env("HOMEBREW_NO_ANALYTICS", "1").stdin(std::process::Stdio::null());
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn homebrew_path() -> Option<PathBuf> {
+    // Only an existing industry-standard local installation. Never bootstrap a
+    // shell package manager or take a PATH-supplied alias.
+    for (entry, exact) in [
+        ("/opt/homebrew/bin/brew", "/opt/homebrew/bin/brew"),
+        ("/usr/local/bin/brew", "/usr/local/Homebrew/bin/brew"),
+    ] {
+        let entry = Path::new(entry);
+        if entry.canonicalize().is_ok_and(|actual| actual == Path::new(exact) && actual.is_file()) {
+            return Some(entry.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub fn may_install_with_homebrew(app: &Listing) -> bool {
+    mac_cask(app).is_some() && homebrew_path().is_some()
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_macos_app(
+    app: &Listing, phase: impl Fn(&'static str), still_signed_in: impl Fn() -> bool,
+) -> Result<InstallResult<AppStatus>, String> {
+    if !still_signed_in() { return Ok(InstallResult::Cancelled); }
+    let present = app_status(app);
+    if present.path.is_some() { return Ok(InstallResult::Installed(present)); }
+    let Some((cask, brew)) = mac_cask(app).zip(homebrew_path())
+        else { return Ok(InstallResult::Publisher); };
+    let package = format!("homebrew/cask/{}", cask.token);
+    phase("Checking the official Homebrew registry…");
+    let Some(official) = official_cask(&cask) else { return Ok(InstallResult::Publisher); };
+    if !still_signed_in() { return Ok(InstallResult::Cancelled); }
+    let data = match brew_command(&brew).args(["info", "--json=v2", "--cask", &package]).output() {
+        Ok(data) if data.status.success() && data.stdout.len() <= 65_536 => data.stdout,
+        _ => return Ok(InstallResult::Publisher),
+    };
+    let snapshot: serde_json::Value = serde_json::from_slice(&data)
+        .map_err(|_| "Homebrew returned an invalid package record.")?;
+    let Some(local) = snapshot["casks"].as_array().filter(|rows| rows.len() == 1).and_then(|rows| rows.first())
+        else { return Ok(InstallResult::Publisher); };
+    let Some(app_name) = release_cask_match(app, &cask, &official, local)
+        else { return Ok(InstallResult::Publisher); };
+
+    let expected_paths = std::iter::once(Path::new("/Applications").join(&app_name))
+        .chain(env::var_os("HOME").map(|home| Path::new(&home).join("Applications").join(&app_name)))
+        .collect::<Vec<_>>();
+    let verified_path = || expected_paths.iter().find_map(|path| {
+        let valid = safe_executable(app, path).ok()?;
+        if !valid_bundle_program(&valid) { return None; }
+        let verified = Command::new("/usr/bin/codesign").args(["--verify", "--strict", "-R=anchor apple generic"])
+            .arg(&valid).output().is_ok_and(|output| output.status.success())
+            && Command::new("/usr/sbin/spctl").args(["--assess", "--type", "execute"])
+                .arg(&valid).output().is_ok_and(|output| output.status.success());
+        verified.then_some(valid)
+    });
+    if local["installed"].as_str().is_some() {
+        if let Some(path) = verified_path() {
+            return Ok(InstallResult::Installed(status_for_path(app, Some(path))));
+        }
+    }
+    // An existing item with unverified provenance is not overwritten.
+    if expected_paths.iter().any(|path| std::fs::symlink_metadata(path).is_ok()) {
+        return Ok(InstallResult::Blocked);
+    }
+    if !still_signed_in() { return Ok(InstallResult::Cancelled); }
+    phase("Installing through Homebrew…");
+    let result = brew_command(&brew).args(["install", "--cask", &package])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().map_err(|_| "The macOS package manager did not start.")?;
+    if !still_signed_in() { return Ok(InstallResult::Cancelled); }
+    if !result.success() {
+        return Err("Homebrew did not complete the install. Open the publisher’s page for normal setup help.".into());
+    }
+    if let Some(path) = verified_path() {
+        Ok(InstallResult::Installed(status_for_path(app, Some(path))))
+    } else if expected_paths.iter().any(|path| path.exists()) {
+        Err("macOS could not verify the installed application’s signature.".into())
+    } else {
+        Ok(InstallResult::Locate)
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum InstallResult<T> {
     Installed(T),
@@ -1268,7 +1631,7 @@ pub fn install_windows_app(
     let manager = get_app(app);
     install_sequence(manager, || {
         if !still_signed_in() { return Ok(InstallerStep::Cancelled); }
-        let Some(asset) = vendor_installer(&app.id, windows::native_arm64())
+        let Some(asset) = vendor_installer(app_icon_key(app), windows::native_arm64())
             .filter(|asset| !has_newer(Some(asset.version), app.windows_version.as_deref()))
             else { return Ok(InstallerStep::Unavailable); };
         phase("Verifying and opening the official publisher installer…");
@@ -1388,7 +1751,7 @@ mod tests {
     }
 
     #[test]
-    fn versioned_store_supports_seventh_local_only_title_for_both_roles() {
+    fn versioned_store_supports_seventh_curated_title_for_both_roles() {
         use crate::identity::{fixture_portal, Role};
         let mut doc = sample();
         doc["version"] = 3.into();
@@ -1409,7 +1772,7 @@ mod tests {
             assert_eq!(entries[0].windows_version.as_deref(), Some("2.4.10"));
             assert_eq!(entries[0].macos_version.as_deref(), Some("2.4.8"));
             assert_eq!(entries.iter().filter(|entry| matches_search(entry, "KRITA")).count(), 1);
-            assert!(!can_winget(&entries[6]));
+            assert!(can_winget(&entries[6]));
             assert_eq!(entries[6].publisher_url, "https://krita.org/en/");
         }
     }
@@ -1473,6 +1836,146 @@ mod tests {
         header[87] = 0;
         header[156] = 1;
         assert!(verify_windows_pe(Cursor::new(header)).is_err());
+    }
+
+    fn freecad_store() -> Vec<Listing> {
+        let mut store = sample();
+        store["version"] = 4.into();
+        store["apps"].as_array_mut().unwrap().push(json!({
+            "id":"custom-0123456789abcdef0123456789abcdef",
+            "title":"FreeCAD",
+            "publisher_url":"https://www.freecad.org/",
+            "description":"3D parametric modeller",
+            "metadata_source":"homebrew",
+            "macos_cask_token":"freecad",
+            "enabled":true
+        }));
+        parse_catalog(store.to_string().as_bytes(), 4).unwrap()
+    }
+
+    fn freecad_registry_fixture() -> serde_json::Value {
+        json!({
+            "token":"freecad", "tap":"homebrew/cask", "homepage":"https://www.freecad.org/",
+            "disabled":false, "version":"26.3",
+            "url":"https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-macOS15-arm64.dmg",
+            "sha256":"ae6e50eac61e826b7beb48502f612f7ab7b28c0306a79f4e6c9625f047dfbb42",
+            "ruby_source_checksum":{"sha256":"7acec76633c46107040643928a60d62b22c0f7b1efbe2526ee9fbbe7a41520f3"},
+            "artifacts":[{"app":["FreeCAD.app"],"target":"/Applications/FreeCAD.app"},
+                         {"zap":[{"trash":["~/Library/Caches/FreeCAD"]}]}],
+            "variations":{"tahoe":{"url":"https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-macOS10-x86_64.dmg",
+                                  "sha256":"77a6b4b424a71227ed71fc09c05acb9f7becdd08df55fee8d2792cadb667d00b"}}
+        })
+    }
+
+    #[test]
+    fn novel_cask_uses_official_and_local_registry_metadata_for_both_roles() {
+        use crate::identity::{fixture_portal, Role};
+        let official = freecad_registry_fixture();
+        for role in [Role::Staff, Role::Student] {
+            let device = fixture_portal(role, |operation, _| {
+                assert_eq!(operation, "projects");
+                Ok(json!({"projects":[]}))
+            });
+            let rows = store_entries_with(&device, || Ok(freecad_store())).unwrap();
+            let app = rows.last().unwrap();
+            assert_eq!(app.title, "FreeCAD");
+            assert_eq!(app.description, "3D parametric modeller");
+            assert!(!can_winget(app), "Mac registry never grants Windows installer authority");
+            let cask = mac_cask(app).unwrap();
+            assert_eq!(release_cask_match(app, &cask, &official, &official).as_deref(), Some("FreeCAD.app"));
+            let mut intel = official.clone();
+            intel["url"] = official["variations"]["tahoe"]["url"].clone();
+            intel["sha256"] = official["variations"]["tahoe"]["sha256"].clone();
+            assert_eq!(release_cask_match(app, &cask, &official, &intel).as_deref(), Some("FreeCAD.app"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "read-only official HTTPS check; no install"]
+    fn real_registry_freecad_matches_approved_publisher() {
+        let app = freecad_store().pop().unwrap();
+        let cask = mac_cask(&app).unwrap();
+        let official = official_cask(&cask).expect("official Homebrew record");
+        assert_eq!(release_cask_match(&app, &cask, &official, &official).as_deref(), Some("FreeCAD.app"));
+        println!("Verified FreeCAD version {} and the published installer digest", official["version"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_discovery_accepts_renamed_valid_bundle_and_rejects_mismatched_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let app_path = folder.path().canonicalize().unwrap().join("Renamed classroom editor.app");
+        std::fs::create_dir_all(app_path.join("Contents/MacOS")).unwrap();
+        let info = app_path.join("Contents/Info.plist");
+        let plist = |id| format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>{id}</string>
+  <key>CFBundleExecutable</key><string>Editor</string>
+</dict></plist>"#);
+        std::fs::write(&info, plist("org.blenderfoundation.blender")).unwrap();
+        let executable = app_path.join("Contents/MacOS/Editor");
+        std::fs::write(&executable, b"fixture file; never executed").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let blender = listing(builtin("blender").unwrap(), "Blender");
+        assert_eq!(safe_executable(&blender, &app_path).unwrap(), app_path);
+        std::fs::write(&info, plist("org.example.unrelated")).unwrap();
+        assert!(safe_executable(&blender, &app_path).is_err());
+    }
+
+    #[test]
+    fn registry_hints_cannot_override_exact_homepage_path_signature_or_artifact_scope() {
+        let mut app = freecad_store().pop().unwrap();
+        let official = freecad_registry_fixture();
+        for (key, value) in [
+            ("tap", json!("external/tools")),
+            ("homepage", json!("https://www.freecad.org/unrelated")),
+            ("token", json!("other")),
+            ("disabled", json!(true)),
+            ("sha256", json!("no_check")),
+            ("ruby_source_checksum", json!({"sha256":"a".repeat(64)})),
+            ("url", json!("https://example.org/setup.dmg")),
+            ("artifacts", json!([{"preflight": ["shell command"]}, {"app":["FreeCAD.app"]}])),
+            ("artifacts", json!([{"app":["../../../FreeCAD.app"]}])),
+            ("artifacts", json!([{"app":["FreeCAD.app"],"target":"/System/Applications/Unexpected.app"}])),
+            ("depends_on", json!({"cask":["other-app"]})),
+        ] {
+            let cask = mac_cask(&app).unwrap();
+            let mut changed = official.clone();
+            changed[key] = value;
+            assert!(release_cask_match(&app, &cask, &official, &changed).is_none(), "{key}");
+        }
+        let cask = mac_cask(&app).unwrap();
+        assert!(release_cask_match(&app, &cask, &serde_json::Value::Null, &official).is_none());
+        app.macos_version = Some("27.0".into());
+        assert!(release_cask_match(&app, &mac_cask(&app).unwrap(), &official, &official).is_none());
+        app.macos_cask_token = Some("../unsafe".into());
+        assert!(mac_cask(&app).is_none());
+    }
+
+    #[test]
+    fn alias_dedup_retains_stable_ids_and_an_unrelated_site_cannot_spoof_codex_or_krita() {
+        let mut store = sample();
+        store["version"] = 4.into();
+        let custom = |id, title, publisher| json!({"id":format!("custom-{id}"), "title":title,
+            "publisher_url":publisher, "enabled":true, "icon_key":"codex", "windows_package_id":"KDE.Krita"});
+        store["apps"].as_array_mut().unwrap().extend([
+            custom("a".repeat(32), "OpenCode alias", "https://opencode.ai/download/"),
+            custom("b".repeat(32), "Codex", "https://chatgpt.com/download/"),
+            custom("c".repeat(32), "ChatGPT", "https://chatgpt.com/download/"),
+            custom("d".repeat(32), "Krita", "https://krita.org/en/download/"),
+            custom("e".repeat(32), "Krita alternate", "https://krita.org/en/"),
+            custom("f".repeat(32), "Krita plugin", "https://krita.org/en/unrelated/"),
+        ]);
+        let rows = parse_catalog(store.to_string().as_bytes(), 4).unwrap();
+        for id in ["opencode", "codex", "krita"] {
+            assert_eq!(rows.iter().filter(|row| app_icon_key(row) == id).count(), 1, "{id}");
+        }
+        assert_eq!(rows.iter().find(|row| app_icon_key(row) == "codex").unwrap().id,
+            format!("custom-{}", "b".repeat(32)));
+        let plugin = rows.iter().find(|row| row.title == "Krita plugin").unwrap();
+        assert!(!can_winget(plugin) && mac_cask(plugin).is_none());
     }
 
     #[test]

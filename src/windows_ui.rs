@@ -49,6 +49,7 @@ const ID_MODEL: u16 = 21;
 const ID_WORKSPACE: u16 = 22;
 const ID_STORE: u16 = 23;
 const ID_LIBRARY: u16 = 26;
+const ID_CODEX_ACCESS: u16 = 27;
 const ID_SEARCH: u16 = 24;
 const ID_CODING: u16 = 25;
 const FIRST_DETAILS: u16 = 130;
@@ -478,6 +479,8 @@ impl Window {
             !self.busy && !self.hosted_models.is_empty() && self.verified,
         );
         enable(hwnd, ID_WORKSPACE, !self.busy && self.verified);
+        enable(hwnd, ID_CODEX_ACCESS, !self.busy);
+        show(hwnd, ID_CODEX_ACCESS, signed);
         enable(hwnd, ID_CODING, !self.busy && !self.editor_open && self.verified && self.approved
             && self.entries.iter().any(|(app, _)| app.id == "opencode"));
         let selected = self.selected_project(hwnd);
@@ -771,6 +774,10 @@ impl Window {
         });
     }
     fn start_action(&mut self, hwnd: Handle, app: Listing, action: AppAction) {
+        if matches!(action, AppAction::Open | AppAction::Coding) && library::app_icon_key(&app) == "codex" {
+            self.status(hwnd, crate::stock_codex::device_access(self.device.as_deref()).message());
+            return;
+        }
         let Some(device) = self
             .device
             .clone()
@@ -1379,8 +1386,9 @@ fn populate(hwnd: Handle) {
     child(hwnd, "STATIC", "Search apps", 1008, 259, 246, 88, 24, 0);
     child(hwnd, "EDIT", "", ID_SEARCH, 350, 243, 329, 29, WS_TABSTOP | 0x00800000 | 0x80);
     child(hwnd, "STATIC", "", 1009, 24, 283, 450, 25, 0);
+    child(hwnd, "BUTTON", "Codex access", ID_CODEX_ACCESS, 695, 275, 179, 28, WS_TABSTOP);
     child(hwnd, "STATIC", "", 1010, 24, 340, 850, 30, 0);
-    child(hwnd, "BUTTON", "Coding workspace…", ID_CODING, 695, 243, 179, 29, WS_TABSTOP);
+    child(hwnd, "BUTTON", "OpenCode workspace…", ID_CODING, 695, 243, 179, 29, WS_TABSTOP);
     for slot in 0..6u16 {
         let x = 24 + 289 * i32::from(slot % 3);
         let y = 308 + 146 * i32::from(slot / 3);
@@ -1467,7 +1475,7 @@ fn brand_logo(dc: Handle) {
 }
 
 fn app_icon(dc: Handle, app: &Listing, x: i32, y: i32) {
-    if let Some(bitmap) = crate::app_icons::bmp(&app.id) {
+    if let Some(bitmap) = crate::app_icons::bmp(library::app_icon_key(app)) {
         draw_bitmap(dc, bitmap, x, y, 38, 38);
     } else {
         panel(dc, 0x00ffffff, x, y, 38, 38);
@@ -1568,6 +1576,7 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                             model.load_models(hwnd);
                         },
                         ID_WORKSPACE=>model.open_workspace(hwnd),
+                        ID_CODEX_ACCESS=>model.status(hwnd, crate::stock_codex::device_access(model.device.as_deref()).message()),
                         ID_CODING=>if let Some((app,_))=model.entries.iter().find(|(app,_)| app.id == "opencode").cloned() {
                             model.start_action(hwnd,app,AppAction::Coding);
                         },

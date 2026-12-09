@@ -2,7 +2,7 @@
 
 TTA Classroom opens approved installed apps and enrolled coding workspaces in a native Windows or macOS app. An enrolled Google account is required for classroom access.
 
-Download a ZIP for your device from the [official releases page](https://github.com/The-Tech-Academy-BD/classroom-launcher/releases). Check it against that release's `SHA256SUMS.txt`, extract the archive and follow the included setup notes. Choose Windows x64 for Intel or AMD, Windows ARM64 for Windows on Arm, or universal macOS for Apple silicon and Intel. Install supported [OpenCode Desktop](https://opencode.ai/download) separately for coding. See [preview setup and testing](PRIVATE-TEST.md) for device sign-in, local projects, explicit staging and feedback.
+Download a ZIP for your device from the [official releases page](https://github.com/shamstta/classroom-launcher/releases). Check it against that release's `SHA256SUMS.txt`, extract the archive and follow the included setup notes. Choose Windows x64 for Intel or AMD, Windows ARM64 for Windows on Arm, or universal macOS for Apple silicon and Intel. Install the coding app authorized for your device. The pilot supports a separately enrolled stock Codex profile on Mac and the existing [OpenCode Desktop](https://opencode.ai/download) workspace. See [preview setup and testing](PRIVATE-TEST.md) for device sign-in, local projects, explicit staging and feedback.
 
 These GitHub preview packages use unsigned Windows executables and an ad-hoc-signed macOS app without Apple notarization. Keep OS protections enabled and use an existing working launcher if your OS blocks the preview.
 
@@ -14,11 +14,17 @@ Sign in with your enrolled Google account and open **TTA Store**. Staff and stud
 
 On Windows, **Install** first tries WinGet when the app has a supported package. If that package is unavailable, Classroom can verify a publisher installer for OpenCode, VS Code or Blender on x64 and ARM64, and Arduino IDE on x64. Other titles offer their approved publisher page. Cancelling or a Windows security block stops the attempt.
 
-For the TTA coding connection, select **OpenCode → Coding workspace…**, then choose your approved workspace and local project folder. Plain **Open** starts the installed editor.
+For a supported Mac app, Classroom can use an existing Homebrew installation. It checks the official cask token, publisher homepage and download metadata against the local package plan before you install. You can also open the publisher page. A new app does not have to be one of the built-in titles.
+
+## Open a coding project
+
+On an enrolled private Mac with a configured TTA Codex Desktop profile, choose **Open Codex…** and select a local project folder. Classroom verifies the scoped profile and the signed app. If that profile already has a window open, switch to it and choose **File → Open Folder**. An integrated Codex launch requires that profile to belong to the signed-in Classroom account.
+
+For an existing OpenCode chat, or a device without a configured Classroom Codex profile, select **OpenCode → Coding workspace…** and choose its granted workspace and local folder. Opening the Store or switching coding apps leaves existing project files and chats in place.
 
 ## Managing the school Store
 
-Sign in to the pilot with the catalogue owner’s enrolled Google account. Choose **Manage classroom apps**, enter an app’s display name and its official HTTPS publisher page, then choose **Publish app**. Staff and students can refresh TTA Store to see the same enabled title. Use **Disable** to hide it or **Edit or remove** to change a custom title. Publishing a title does not install it on anyone’s computer. [Manage classroom apps](https://pilot.thetechacademy.net/ct183/access/owner/classroom/)
+Sign in as the catalogue owner. Paste one official HTTPS app page under **Add an app by link** and choose **Preview app**. Review the suggested name, publisher and available installation methods. Recognized publisher links have curated profiles. For other apps, an exact official Homebrew homepage match can supply the title, description and a supported Mac installer. If no verified package matches, review the proposed display name and publisher page for manual setup. Choose **Publish to TTA Store** to make it visible to both roles. An existing match takes you to its current entry. Use **Manage** to edit a published title and **Disable** to hide it. A publisher without a verified package can still be listed for manual setup. [Manage classroom apps](https://pilot.thetechacademy.net/ct183/access/owner/classroom/)
 
 ## Build and test from source
 

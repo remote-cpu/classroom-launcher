@@ -1,5 +1,5 @@
 //! AppKit window implemented in Rust. AppKit objects stay on the main thread.
-use crate::{coding, identity, library, personal_library::LibraryState};
+use crate::{coding, identity, library, personal_library::LibraryState, stock_codex};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     path::{Path, PathBuf},
@@ -139,7 +139,10 @@ struct Screen {
     detail_container: usize,
     result_label: usize,
     refresh_button: usize,
-    project_controls: [usize; 3],
+    project_controls: [usize; 6],
+    codex_button: usize,
+    codex_caption: usize,
+    codex_access: stock_codex::Access,
     visible: Vec<usize>,
     active_app: Option<usize>,
     query: String,
@@ -168,6 +171,8 @@ const WORKSPACE: isize = 7;
 const STORE_TAB: isize = 14;
 const LIBRARY_TAB: isize = 15;
 const ADD_LIBRARY: isize = 17;
+const OPEN_CODEX: isize = 18;
+const OPEN_CODE_FALLBACK: isize = 19;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -178,6 +183,7 @@ enum Section {
 struct AccountLabels {
     name: String,
     details: String,
+    codex_access: stock_codex::Access,
 }
 
 #[derive(Clone)]
@@ -315,6 +321,11 @@ fn account_changed(value: Option<AccountLabels>) {
         for control in view.project_controls {
             hide(control, !view.signed_in);
         }
+        view.codex_access = value.as_ref().map_or(stock_codex::Access::SignedOut, |labels| labels.codex_access);
+        let codex_ready = view.codex_access == stock_codex::Access::Ready;
+        style_button(view.codex_button as Obj, if codex_ready { "Open Codex…" } else { "Codex access" }, codex_ready);
+        send!(view.codex_caption as Obj, "setStringValue:",
+              (string(if codex_ready { "Authorized Codex profile" } else { "Codex unavailable on this account" })): Obj => ());
         draw_catalogue(view);
         let name = value.as_ref().map_or("Signed out", |labels| labels.name.as_str());
         let details = value.as_ref().map_or("", |labels| labels.details.as_str());
@@ -335,7 +346,7 @@ fn labelled(device: &identity::NativeDevice) -> AccountLabels {
         Some(student_id) if device.role() == identity::Role::Student => format!("Student ID {student_id}"),
         _ => format!("{role} · {}", if device.remembered() { "Private Mac" } else { "Shared session" }),
     };
-    AccountLabels { name: name.into(), details }
+    AccountLabels { name: name.into(), details, codex_access: stock_codex::device_access(Some(device)) }
 }
 
 fn begin(status: &str, task: impl FnOnce() + Send + 'static) {
@@ -519,7 +530,7 @@ unsafe fn refresh_bundle_icons(view: &mut Screen) {
     let previously = std::mem::take(&mut view.bundle_icons);
     let mut stale = previously;
     for app in &view.rows {
-        if view.icons.contains_key(&app.id) { continue; }
+        if view.icons.contains_key(library::app_icon_key(app)) { continue; }
         let Some(path) = view.installations.get(&app.id).and_then(|status| status.path.as_ref()) else { continue; };
         let Some(display) = path.to_str() else { continue; };
         let existing = stale.remove(&app.id);
@@ -543,7 +554,7 @@ unsafe fn refresh_bundle_icons(view: &mut Screen) {
 }
 
 unsafe fn app_icon(view: &Screen, app: &library::Listing) -> Obj {
-    if let Some(icon) = view.icons.get(&app.id) {
+    if let Some(icon) = view.icons.get(library::app_icon_key(app)) {
         return *icon as Obj;
     }
     if let Some((_, icon)) = view.bundle_icons.get(&app.id) {
@@ -755,7 +766,7 @@ unsafe fn draw_detail(view: &Screen) {
     if app.id == "opencode" {
         let divider = box_view(body, rect(19.0, top - 215.0, full - 39.0, 1.0), BORDER, BORDER, 0.0);
         send!(divider, "setBorderWidth:", (0.0): f64 => ());
-        button(body, view.target as Obj, "Coding workspace…", CODING, rect(14.0, top - 261.0, 202.0, 35.0));
+        button(body, view.target as Obj, "OpenCode workspace…", CODING, rect(14.0, top - 261.0, 202.0, 35.0));
         label(body, "Edit and test in a local folder.", rect(19.0, top - 285.0, full - 39.0, 21.0), 13.0, false, MUTED);
         label(body, "Choose when to stage a VPS preview.", rect(19.0, top - 308.0, full - 39.0, 21.0), 13.0, false, MUTED);
     }
@@ -839,23 +850,85 @@ fn installed_location(view: &Screen, item: &library::Listing) -> Option<PathBuf>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LibraryAction { Open, Get, Update }
 
+static INSTALL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn install_library_app(item: library::Listing) {
+    use std::sync::atomic::Ordering;
+    let Some(account) = ACCOUNT.lock().ok().and_then(|value| value.clone()) else {
+        line("Continue with Google before installing an app.");
+        return;
+    };
+    if library::may_install_with_homebrew(&item)
+        && !confirm("Install this app?",
+                    &format!("Use this Mac’s Homebrew to install {} from its reviewed publisher?", item.title),
+                    "Install") {
+        line("Installation cancelled.");
+        return;
+    }
+    if INSTALL_ACTIVE.swap(true, Ordering::AcqRel) {
+        line("An app installation is already being checked.");
+        return;
+    }
+    line("Checking the available installation options…");
+    std::thread::spawn(move || {
+        let current = || ACCOUNT.lock().ok().and_then(|value| value.clone())
+            .is_some_and(|value| Arc::ptr_eq(&value, &account) && value.active());
+        let result = library::refresh_store_listing(&account, &item).and_then(|approved| {
+            library::install_macos_app(&approved, |phase| {
+                let device = account.clone();
+                post(move || {
+                    if ACCOUNT.lock().ok().and_then(|value| value.clone())
+                        .is_some_and(|value| Arc::ptr_eq(&value, &device) && value.active()) {
+                        line(phase);
+                    }
+                });
+            }, current)
+        });
+        post(move || {
+            INSTALL_ACTIVE.store(false, Ordering::Release);
+            let active = ACCOUNT.lock().ok().and_then(|value| value.clone())
+                .is_some_and(|value| Arc::ptr_eq(&value, &account) && value.active());
+            if !active { return; }
+            match result {
+                Ok(library::InstallResult::Installed(status)) => {
+                    if let Some(path) = status.path.clone() {
+                        remember_library_app(item, path, status, false);
+                    }
+                }
+                Ok(library::InstallResult::Publisher) => {
+                    let result = open_url(mac_publisher(&item));
+                    line(result.err().as_deref().unwrap_or("Publisher page opened. After installing, refresh the Store or choose Locate app."));
+                }
+                Ok(library::InstallResult::Locate) => line("Setup ended. Choose Locate app once the installation has finished."),
+                Ok(library::InstallResult::Cancelled) => line("Installation cancelled."),
+                Ok(library::InstallResult::Blocked) => line("The device stopped this installation."),
+                Err(error) => line(&error),
+            }
+        });
+    });
+}
+
 fn open_library_app(item: library::Listing, action: LibraryAction) {
     if screen(|view| view.signed_in) != Some(true) {
         line("Continue with Google before opening an app.");
         return;
     }
-    if action != LibraryAction::Open {
+    if action == LibraryAction::Open && library::app_icon_key(&item) == "codex" {
+        open_codex();
+        return;
+    }
+    if action == LibraryAction::Get {
+        install_library_app(item);
+        return;
+    }
+    if action == LibraryAction::Update {
         let installed = screen(|view| installed_location(view, &item)).flatten();
         begin("Checking the publisher…", move || {
             let result = verified_listing(&item).and_then(|item| {
-                if action == LibraryAction::Update {
-                    if !library::status_for_path(&item, installed).update_available {
-                        return Err("No newer version is confirmed. Refresh the library.".into());
-                    }
-                    open_url(library::update_publisher(&item))
-                } else {
-                    open_url(mac_publisher(&item))
+                if !library::status_for_path(&item, installed).update_available {
+                    return Err("No newer version is confirmed. Refresh the library.".into());
                 }
+                open_url(library::update_publisher(&item))
             });
             post(move || line(result.err().as_deref().unwrap_or("Publisher page opened.")));
         });
@@ -1087,6 +1160,62 @@ fn checked_editor(executable: &Path) -> Result<PathBuf, String> {
     Ok(executable.join("Contents/MacOS/OpenCode"))
 }
 
+fn open_codex() {
+    let device = ACCOUNT.lock().ok().and_then(|slot| slot.clone());
+    let access = stock_codex::device_access(device.as_deref());
+    if access != stock_codex::Access::Ready {
+        line(access.message());
+        return;
+    }
+    let Some(device) = device else { return; };
+    let profile = match stock_codex::Profile::discover() {
+        Ok(profile) => profile,
+        Err(error) => { line(&error); return; }
+    };
+    let Some(folder) = choose_location("Open local project in Codex", true, None) else {
+        line("No local project folder was selected.");
+        return;
+    };
+    let folder = match profile.folder(&folder) {
+        Ok(folder) => folder,
+        Err(error) => { line(&error); return; }
+    };
+    begin("Checking the authorized Codex profile…", move || {
+        let result = profile.launch(&device, &folder);
+        post(move || {
+            let still_current = ACCOUNT.lock().ok().and_then(|slot| slot.clone())
+                .is_some_and(|current| Arc::ptr_eq(&current, &device) && current.active());
+            if !still_current { return; }
+            match result {
+                Ok(stock_codex::Launch::Opened) => line("Started the authorized Codex profile with your selected project folder."),
+                Ok(stock_codex::Launch::AlreadyOpen(pid)) => {
+                    let help = format!("Your authorized Codex window is already open. In that window, choose File → Open Folder and select:
+
+{}", folder.display());
+                    if confirm("Open the folder in Codex", &help, "Switch to authorized Codex")
+                        && !(profile.still_scoped_window(pid) && focus_stock_codex(pid)) {
+                        line("The scoped Codex window could not be identified. Reopen Classroom and try again.");
+                    } else {
+                        line("Choose File → Open Folder in the authorized Codex window.");
+                    }
+                }
+                Err(error) => line(&error),
+            }
+        });
+    });
+}
+
+fn focus_stock_codex(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return false; };
+    unsafe {
+        let app = send!(class("NSRunningApplication\0"), "runningApplicationWithProcessIdentifier:", (pid): i32 => Obj);
+        if app.is_null() { return false; }
+        let identifier = send!(app, "bundleIdentifier" => Obj);
+        let correct = send!(identifier, "isEqualToString:", (string("com.openai.codex")): Obj => bool);
+        correct && send!(app, "activateWithOptions:", (3): usize => bool)
+    }
+}
+
 fn open_workspace() {
     let session = ACCOUNT.try_lock().ok().and_then(|account| account.as_ref().map(|device| device.role()));
     let Some(role) = session else {
@@ -1185,6 +1314,7 @@ extern "C" fn action(_: Obj, _: Sel, sender: Obj) {
         }
         STAGE => stage(),
         WORKSPACE => open_workspace(),
+        OPEN_CODEX => open_codex(),
         STORE_TAB => choose_section(Section::Store),
         LIBRARY_TAB => choose_section(Section::Library),
         ADD_LIBRARY => {
@@ -1198,10 +1328,18 @@ extern "C" fn action(_: Obj, _: Sel, sender: Obj) {
                 remember_library_app(app, path, install, false);
             }
         }
-        CODING => {
-            let entry = screen(|view| view.active_app.and_then(|index| view.rows.get(index)).cloned()).flatten();
+        CODING | OPEN_CODE_FALLBACK => {
+            let entry = screen(|view| {
+                if tag == OPEN_CODE_FALLBACK {
+                    view.rows.iter().find(|app| app.id == "opencode").cloned()
+                } else {
+                    view.active_app.and_then(|index| view.rows.get(index)).cloned()
+                }
+            }).flatten();
             if let Some(entry) = entry.filter(|item| item.id == "opencode") {
                 open_coding(entry);
+            } else if tag == OPEN_CODE_FALLBACK {
+                line("OpenCode is not currently available in the Classroom Store. Refresh apps to check again.");
             }
         }
         OPEN_APP | GET_APP | UPDATE_APP => {
@@ -1325,7 +1463,7 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
     send!(window, "setBackgroundColor:", (color(CANVAS)): Obj => ());
     let content = send!(window, "contentView" => Obj);
     let mut icons = std::collections::HashMap::new();
-    for id in ["opencode", "vscode", "blender", "arduino", "processing", "godot"] {
+    for id in ["codex", "opencode", "vscode", "blender", "arduino", "processing", "godot", "gimp", "inkscape", "krita"] {
         if let Some(png) = crate::app_icons::png(id) {
             let data = send!(class("NSData\0"), "dataWithBytes:length:",
                             (png.as_ptr()): *const u8, (png.len()): usize => Obj);
@@ -1366,9 +1504,13 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
     let sign_out = resizing(button(side, target, "Sign out / switch account", SIGN_OUT,
                                   rect(15.0, 428.0, 199.0, 36.0)), 8);
     hide(sign_out as usize, true);
-    let project_label = resizing(label(side, "PROJECTS", rect(20.0, 365.0, 183.0, 17.0), 11.0, true, BLUE), 8);
-    let project_button = resizing(button(side, target, "Open pilot workspace", WORKSPACE, rect(16.0, 319.0, 195.0, 34.0)), 8);
-    let stage_button = resizing(button(side, target, "Review VPS staging", STAGE, rect(16.0, 280.0, 195.0, 34.0)), 8);
+    let project_label = resizing(label(side, "CODING", rect(20.0, 365.0, 183.0, 17.0), 11.0, true, BLUE), 8);
+    let codex_button = resizing(button(side, target, "Codex access", OPEN_CODEX, rect(16.0, 319.0, 195.0, 34.0)), 8);
+    let codex_caption = resizing(label(side, "", rect(20.0, 290.0, 200.0, 23.0), 11.5, false, MUTED), 8);
+    let fallback_button = resizing(button(side, target, "OpenCode workspace…", OPEN_CODE_FALLBACK,
+                                          rect(16.0, 253.0, 195.0, 34.0)), 8);
+    let project_button = resizing(button(side, target, "Open pilot workspace", WORKSPACE, rect(16.0, 213.0, 195.0, 34.0)), 8);
+    let stage_button = resizing(button(side, target, "Review VPS staging", STAGE, rect(16.0, 174.0, 195.0, 34.0)), 8);
     label(side, &format!("Classroom {}", crate::VERSION), rect(20.0, 56.0, 180.0, 19.0), 12.0, false, MUTED);
     button(side, target, "Setup help", HELP, rect(16.0, 18.0, 95.0, 31.0));
     button(side, target, "What’s new", ABOUT, rect(115.0, 18.0, 96.0, 31.0));
@@ -1411,7 +1553,10 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
         search: search as usize, detail: detail as usize, detail_container: detail_container as usize,
         result_label: result_label as usize,
         refresh_button: refresh_button as usize,
-        project_controls: [project_label as usize, project_button as usize, stage_button as usize],
+        project_controls: [project_label as usize, codex_button as usize, codex_caption as usize,
+                           fallback_button as usize, project_button as usize, stage_button as usize],
+        codex_button: codex_button as usize, codex_caption: codex_caption as usize,
+        codex_access: stock_codex::Access::SignedOut,
         rows: Vec::new(), visible: Vec::new(), active_app: None, query: String::new(), catalogue_generation: 0, located: Default::default(), installations: Default::default(),
         library_state: None, adopted: Default::default(), icons, bundle_icons: Default::default(),
         busy: false, signed_in: false, editor_open: false, selected: None,
@@ -1477,6 +1622,15 @@ unsafe fn smoke_hidden() -> Result<(), String> {
     }
 
     let mut apps = library::preview_entries();
+    apps.retain(|app| app.title != "Krita");
+    if !apps.iter().any(|app| app.id == "codex") {
+        apps.push(library::Listing {
+            id: "codex".into(), title: "Codex".into(), description: "Develop in an authorized coding profile".into(),
+            publisher_url: "https://developers.openai.com/codex/app".into(), windows_version: None,
+            macos_version: None, macos_cask_token: None,
+        });
+    }
+    let expected_rows = apps.len();
     // This synthetic bundle only supplies version metadata to the UI. It is never launched.
     let root = std::env::temp_dir().join(format!("tta-classroom-preview-{}", identity::random()?));
     let bundle = root.join("OpenCode.app");
@@ -1489,15 +1643,21 @@ unsafe fn smoke_hidden() -> Result<(), String> {
     let bundle = bundle.canonicalize().map_err(|error| error.to_string())?;
     apps[0].macos_version = Some("2.4.6".into());
     account_changed(Some(if staff_preview {
-        AccountLabels { name: "Robin Learning".into(), details: "Staff · Private Mac".into() }
+        AccountLabels { name: "Robin Learning".into(), details: "Staff · Private Mac".into(), codex_access: stock_codex::Access::Ready }
     } else {
-        AccountLabels { name: "Alex Learning".into(), details: "Student ID S17".into() }
+        AccountLabels { name: "Alex Learning".into(), details: "Student ID S17".into(), codex_access: stock_codex::Access::NoGrant }
     }));
     let snapshot = |fixture: Option<PathBuf>| apps.iter().map(|app| {
         let path = fixture.clone().filter(|_| app.id == "opencode");
         (app.id.clone(), library::status_for_path(app, path))
     }).collect();
     render_rows(apps.clone(), snapshot(None));
+    let controls = screen(|view| {
+        let expected = if staff_preview { "Open Codex…" } else { "Codex access" };
+        let title = send!(view.codex_button as Obj, "title" => Obj);
+        send!(title, "isEqualToString:", (string(expected)): Obj => bool)
+    });
+    if controls != Some(true) { return Err("The Codex entry did not show the expected eligibility.".into()); }
     let widgets = screen(|view| (view.search, view.store_tab, view.library_tab))
         .ok_or("Native AppKit controls missing.")?;
     send!(widgets.2 as Obj, "performClick:", (std::ptr::null_mut()): Obj => ());
@@ -1542,18 +1702,19 @@ unsafe fn smoke_hidden() -> Result<(), String> {
         let details_button = |tag| !send!(view.detail as Obj, "viewWithTag:", (tag): isize => Obj).is_null();
         let sign_in_hidden = send!(view.sign_in as Obj, "isHidden" => bool);
         let next_build_omitted = send!(view.content as Obj, "viewWithTag:", (8): isize => Obj).is_null();
-        view.visible.len() == 7 && row_button(FIRST_TILE) && row_button(FIRST_TILE + 1)
+        view.visible.len() == expected_rows && expected_rows >= 7 && row_button(FIRST_TILE) && row_button(FIRST_TILE + 1)
             && !row_button(FIRST_TILE + 3) && details_button(OPEN_APP) && details_button(UPDATE_APP)
-            && sign_in_hidden && next_build_omitted && view.icons.len() == 6
+            && sign_in_hidden && next_build_omitted
+            && view.rows.iter().all(|app| view.icons.contains_key(library::app_icon_key(app)))
     });
     if ready != Some(true) {
         return Err("Store app icons, installation actions, sign-in, or control visibility failed.".into());
     }
 
-    send!(widgets.0 as Obj, "setStringValue:", (string("krita")): Obj => ());
+    send!(widgets.0 as Obj, "setStringValue:", (string("codex")): Obj => ());
     change_search(widgets.0 as Obj);
     let filtered = screen(|view| (view.visible.len(),
-        view.active_app.and_then(|i| view.rows.get(i)).is_some_and(|app| app.title == "Krita"),
+        view.active_app.and_then(|i| view.rows.get(i)).is_some_and(|app| app.title == "Codex"),
         send!(view.detail as Obj, "viewWithTag:", (UPDATE_APP): isize => Obj).is_null()));
     if filtered != Some((1, true, true)) { return Err("Store search or unknown version handling failed.".into()); }
 
@@ -1603,7 +1764,7 @@ unsafe fn smoke_hidden() -> Result<(), String> {
     if denied != Some(true) { return Err("Workspace action did not enforce sign-in.".into()); }
 
     drop(cleanup);
-    println!("Native AppKit Store and My Library passed: seven apps, six vendor icons, search, shared inventory, fresh and adopted state, Open/Update, private sign-out, and no Next.js button. No network calls.");
+    println!("Native AppKit Store and My Library passed: owner-curated apps and vendor icons, search, shared inventory, fresh and adopted state, Open/Update, private sign-out, and no Next.js button. No network calls.");
     Ok(())
 }
 
