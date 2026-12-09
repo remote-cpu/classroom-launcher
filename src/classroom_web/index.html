@@ -9,10 +9,10 @@
 <script defer src="/classroom.js"></script>
 </head>
 <body>
-<header class="bar">
+<header class="bar" id="login-bar">
   <img src="/brand.png" alt="The Tech Academy">
-  <div><strong>TTA Classroom</strong><small id="version"></small></div>
-  <button type="button" data-command="changelog" class="quiet">What’s new</button>
+  <div><strong>TTA Classroom</strong><small class="version"></small></div>
+  <button type="button" data-command="changelog">What’s new</button>
 </header>
 <main>
   <section id="sign-in" class="welcome" aria-labelledby="welcome-title">
@@ -30,29 +30,49 @@
     </div>
   </section>
   <section id="classroom" class="classroom" hidden aria-label="Classroom">
-    <aside>
-      <nav aria-label="Classroom sections">
-        <button type="button" data-panel="store">TTA Store</button>
-        <button type="button" data-panel="library">Library</button>
-        <button type="button" data-panel="coding">Coding</button>
-        <button type="button" data-panel="account">Account</button>
-      </nav>
+    <aside class="rail">
+      <img class="rail-logo" src="/brand.png" alt="The Tech Academy">
+      <section class="rail-section" aria-labelledby="account-title">
+        <h2 class="overline" id="account-title">Account</h2>
+        <p class="account-name" id="identity"></p>
+        <p class="account-line" id="student-id"></p>
+        <p class="account-line" id="account-mode"></p>
+        <button type="button" data-command="sign-out">Sign out / switch account</button>
+      </section>
+      <section class="rail-section projects" aria-labelledby="projects-title">
+        <h2 class="overline" id="projects-title">Projects</h2>
+        <button type="button" data-panel="coding">Coding workspace…</button>
+        <button type="button" data-command="workspace">Open pilot workspace</button>
+        <button type="button" data-command="stage">Review VPS staging</button>
+      </section>
+      <div class="rail-footer">
+        <p class="version"></p>
+        <div><button type="button" data-command="help">Setup help</button>
+        <button type="button" data-command="changelog">What’s new</button></div>
+      </div>
     </aside>
     <div class="workspace">
       <section id="apps" aria-labelledby="apps-title">
-        <div class="section-bar"><div><h1 id="apps-title">TTA Store</h1></div>
-          <button type="button" data-command="refresh" class="quiet">Refresh</button>
+        <div class="section-bar"><div><h1 id="apps-title">TTA Store</h1><p id="apps-subtitle">Discover school-approved apps for Windows.</p></div>
+          <button type="button" data-command="refresh">Refresh apps</button>
         </div>
-        <label for="search" class="search-label">Search apps</label>
-        <input id="search" type="search" placeholder="Search by name" autocomplete="off">
-        <p id="app-count" class="small muted"></p>
         <div class="app-layout">
-          <ul id="app-list" class="app-list" aria-label="Apps"></ul>
-          <div id="details" class="detail-card"></div>
+          <div class="app-browser">
+            <nav aria-label="Classroom app views">
+              <button type="button" data-panel="store">TTA Store</button>
+              <button type="button" data-panel="library">My Library</button>
+            </nav>
+            <label for="search" class="sr-only">Search apps</label>
+            <input id="search" type="search" placeholder="Search the TTA Store" autocomplete="off">
+            <p id="app-count" class="small muted"></p>
+            <ul id="app-list" class="app-list" aria-label="Apps"></ul>
+          </div>
+          <section id="details" class="detail-card" tabindex="-1" aria-label="App details"></section>
         </div>
       </section>
       <section id="coding" aria-labelledby="coding-title" hidden>
-        <p class="overline">Local projects</p><h1 id="coding-title">Coding</h1>
+        <button class="back" type="button" data-panel="back">← Back to apps</button>
+        <h1 id="coding-title">Coding workspace</h1>
         <p class="muted">Choose the local folder your coding app can use. Files stay there until you explicitly stage them.</p>
         <div class="detail-card coding-card">
           <label for="project">Approved workspace</label><select id="project"></select>
@@ -67,13 +87,10 @@
           </div>
         </div>
       </section>
-      <section id="account" aria-labelledby="account-title" hidden>
-        <h1 id="account-title">Account</h1>
-        <div class="detail-card"><p id="identity"></p><button type="button" data-command="sign-out">Sign out / switch account</button></div>
-      </section>
+      <p id="signed-status" class="shell-status" role="status" aria-live="polite"></p>
     </div>
   </section>
 </main>
-<footer><p id="status" role="status" aria-live="polite"></p></footer>
+<footer id="login-status"><p id="status" role="status" aria-live="polite"></p></footer>
 </body>
 </html>

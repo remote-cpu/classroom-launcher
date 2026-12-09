@@ -17,6 +17,7 @@ pub(super) enum Command {
     SignIn(bool),
     SignOut,
     Changelog,
+    Help,
     Refresh,
     Folder,
     Stage,

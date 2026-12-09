@@ -1,0 +1,136 @@
+// Optional browser acceptance. Requires Playwright with Chromium. No accounts or API calls.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+
+const repo = path.resolve(__dirname, '..');
+const output = process.argv[2] && path.resolve(process.argv[2]);
+const origin = 'https://classroom.test';
+const apps = [
+  ['opencode', 'OpenCode', 'Build and test coding projects'],
+  ['vscode', 'Visual Studio Code', 'Write and debug code'],
+  ['blender', 'Blender', 'Model and animate in 3D'],
+  ['arduino', 'Arduino IDE', 'Program microcontrollers'],
+  ['processing', 'Processing', 'Create sketches and graphics'],
+  ['godot', 'Godot', 'Build games'],
+  ['codex', 'Codex', 'Work on a local coding project'],
+].map(([id, name, description], index) => ({
+  id, name, description, icon: id, installed: index === 0, member: index === 0,
+  version: index === 0 ? '2.4.5' : null, latest: index === 0 ? '2.4.6' : null, update: index === 0,
+}));
+const assets = new Map([
+  ['/', 'src/classroom_web/index.html'], ['/classroom.css', 'src/classroom_web/classroom.css'],
+  ['/classroom.js', 'src/classroom_web/classroom.js'], ['/brand.png', 'assets/tta-logo.png'],
+  ...apps.map(app => ['/icons/' + app.id + '.png', 'assets/apps/' + app.id + '.png']),
+]);
+const mime = { '.html': 'text/html', '.css': 'text/css', '.js': 'application/javascript', '.png': 'image/png' };
+const signedOut = {
+  version: '0.1.5', signedIn: false, sharedOnly: true, account: '', folder: '', apps: [],
+  projects: [], models: [], canApps: false, canSelectProject: false, canSelectModel: false,
+  controls: { 'sign-in': true, changelog: true, help: true }, status: 'Sign in with your enrolled Google account.',
+};
+async function snapshot(page, name) {
+  if (output) await page.screenshot({ path: path.join(output, name + '.png'), animations: 'disabled' });
+}
+async function signedInChecks(page, role) {
+  const name = role === 'Student' ? 'Demo Student' : 'Demo Teacher';
+  const id = role === 'Student' ? 'S17' : null;
+  const project = 'practice-project';
+  const state = {
+    ...signedOut, signedIn: true, sharedOnly: false, account: name, accountName: name, studentId: id,
+    accountMode: role + ' · Private PC', hasWorkspace: true, canReviewStage: role === 'Staff', folder: 'Selected local project', apps, canApps: true,
+    projects: [project], selectedProject: project, canSelectProject: true,
+    models: ['Private local Qwen'], selectedModel: 'Private local Qwen', canSelectModel: false,
+    controls: { 'sign-out': true, refresh: true, workspace: true, stage: role === 'Staff', folder: true,
+      opencode: true, codex: true, changelog: true, help: true }, status: 'Checking the approved coding models…',
+  };
+  const render = value => page.evaluate(data => window.renderClassroom(data), value);
+  await render({...signedOut, sharedOnly:false, status:'Restoring your saved sign-in…', controls:{...signedOut.controls, 'sign-in':false}});
+  assert.equal(await page.getByRole('button',{name:/Continue with Google/}).isEnabled(), false);
+  const priorSignIns = await page.evaluate(() => fixtureMessages.filter(m => m.type === 'sign-in').length);
+  await render(state);
+  assert.equal(await page.evaluate(() => fixtureMessages.filter(m => m.type === 'sign-in').length),priorSignIns);
+  const rail = page.locator('.rail');
+  const list = page.locator('#app-list');
+  const details = page.locator('#details');
+  const store = page.getByRole('button', {name: 'TTA Store', exact: true});
+  const library = page.getByRole('button', {name: 'My Library', exact: true});
+  assert.match(await rail.innerText(), new RegExp(name));
+  if (id) assert.match(await rail.innerText(), /S17/);
+  assert.equal(await list.locator('li').count(), 7);
+  const geometry = await page.evaluate(() => {
+    const box = selector => {
+      const {x,y,width,height,right,bottom} = document.querySelector(selector).getBoundingClientRect();
+      return {x,y,width,height,right,bottom};
+    };
+    return { rail: box('.rail'), list: box('#app-list'), last: box('#app-list li:last-child'),
+      tabs: box('nav'), details: box('#details'), overflow: document.documentElement.scrollWidth > innerWidth };
+  });
+  assert(!geometry.overflow && geometry.rail.x < 4 && geometry.rail.width >= 195 && geometry.rail.width <= 245);
+  assert(geometry.rail.height >= 670 && geometry.tabs.y < 155 && geometry.details.y < 160);
+  assert(geometry.list.x >= geometry.rail.right && geometry.details.x > geometry.list.x + 360);
+  assert(geometry.last.bottom <= 690 && geometry.last.bottom <= geometry.list.bottom + 2);
+  await snapshot(page, 'windows-' + role.toLowerCase() + '-1016x705');
+  const row = title => list.locator('li').filter({ hasText: title });
+  const lastMessage = () => page.evaluate(() => window.fixtureMessages.at(-1));
+  const targeted = row('Arduino IDE').getByRole('button', {name: /details/i});
+  await targeted.focus();
+  await page.keyboard.press('Enter');
+  assert.match(await details.innerText(), /Arduino IDE/);
+  await row('OpenCode').getByRole('button', { name: 'Open OpenCode', exact:true }).click();
+  assert.deepEqual(await lastMessage(), {type:'app',value:{id:'opencode',action:'open'}});
+  await library.click();
+  assert.equal(await list.locator('li').count(), 1);
+  await store.click();
+  await page.locator('#search').fill('graphics');
+  assert.equal(await list.locator('li').count(), 1);
+  await page.locator('#search').fill('');
+  await page.getByRole('button', {name:'Refresh apps'}).click();
+  assert.equal((await lastMessage()).type, 'refresh');
+  const stage = rail.locator('[data-command=stage]');
+  assert.equal(await stage.isVisible(), role === 'Staff');
+  if (role === 'Staff') {
+    await stage.click();
+    assert.equal((await lastMessage()).type, 'stage');
+  }
+  await rail.getByRole('button', {name:'Open pilot workspace'}).click();
+  assert.equal((await lastMessage()).type, 'workspace');
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await snapshot(page, 'windows-narrow-' + role.toLowerCase());
+  await rail.getByRole('button', {name:/sign out/i}).click();
+  assert.equal((await lastMessage()).type, 'sign-out');
+  await render(signedOut);
+  assert(!await rail.isVisible() && !(await rail.textContent()).includes(name));
+  assert.equal(await list.locator('li').count(), 0);
+  await page.setViewportSize({width:1016,height:705});
+  return geometry;
+}
+async function main() {
+  if (output) fs.mkdirSync(output, {recursive: true});
+  const browser = await chromium.launch({headless:true, executablePath:process.env.CHROMIUM_PATH || undefined});
+  try {
+    const page = await browser.newPage({viewport:{width:1016,height:705}});
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      const file = url.origin === origin && assets.get(url.pathname);
+      if (!file) return route.abort();
+      return route.fulfill({contentType:mime[path.extname(file)],body:fs.readFileSync(path.join(repo,file))});
+    });
+    await page.addInitScript(() => {
+      window.fixtureMessages = [];
+      window.ipc = {postMessage:message => window.fixtureMessages.push(JSON.parse(message))};
+    });
+    await page.goto(origin);
+    await page.evaluate(data => window.renderClassroom(data), signedOut);
+    assert.equal(await page.locator('#remember-row').isVisible(), false);
+    await snapshot(page, 'windows-login');
+    for (const role of ['Student','Staff']) console.log(role, await signedInChecks(page,role));
+    assert.deepEqual(errors,[]);
+    console.log('Both roles passed the desktop layout, delayed-model navigation, command, grant, narrow width and sign-out checks.');
+  } finally { await browser.close(); }
+}
+main().catch(error => {console.error(error); process.exitCode = 1;});

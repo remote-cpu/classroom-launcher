@@ -28,6 +28,8 @@ For a supported Mac app, Classroom can use an existing Homebrew installation. It
 
 On an enrolled private Mac with a configured TTA Codex Desktop profile, choose **Open Codex…** and select a local project folder. Classroom verifies the scoped profile and the signed app. If that profile already has a window open, switch to it and choose **File → Open Folder**. An integrated Codex launch requires that profile to belong to the signed-in Classroom account.
 
+On Windows, use the **TTA Store** and **My Library** tabs. Choose **Details** beside an app to see its installed version and available actions. The left sidebar shows your signed-in account and granted project controls.
+
 For an existing OpenCode chat, or a device without a configured Classroom Codex profile, select **OpenCode → Coding workspace…** and choose its granted workspace and local folder. Opening the Store or switching coding apps leaves existing project files and chats in place.
 
 On Windows, the stock Codex pilot opens the **Codex CLI in a terminal** for an eligible staff account on a remembered private PC. It uses that account’s existing staging project and requires explicit consent before contacting the Classroom Claude gateway. Students can open their granted OpenCode workspace. [Windows Codex pilot setup](docs/windows-codex-pilot.md)

@@ -1095,7 +1095,7 @@ Publisher
                 _ => enabled && approved,
             };
             (action, allowed)
-        }).chain([("changelog", true)]).collect::<std::collections::BTreeMap<_, _>>();
+        }).chain([("changelog", true), ("help", true)]).collect::<std::collections::BTreeMap<_, _>>();
         let apps = if approved {
             self.entries.iter().map(|(app, status)| {
                 let key = library::app_icon_key(app);
@@ -1114,9 +1114,22 @@ Publisher
             else { Vec::new() };
         let model_index = unsafe { SendMessageW(ctrl(hwnd, ID_MODEL), 0x0147, 0, 0) };
         let selected_model = usize::try_from(model_index).ok().and_then(|index| models.get(index));
+        let account = self.device.as_ref().filter(|device| device.active() && self.verified);
+        let role = account.map(|device| match device.role() {
+            identity::Role::Staff => "Staff",
+            identity::Role::Student => "Student",
+        });
+        let account_name = self.profile.as_ref().and_then(|profile| profile.display_name.as_deref());
+        let account_mode = account.zip(role).map(|(device, role)| {
+            format!("{role} · {}", if device.remembered() { "Private PC" } else { "Shared session" })
+        });
+        let can_review_stage = approved && selected.as_ref().is_some_and(|project| project.permissions.contains("write"));
         let state = serde_json::json!({
             "version": crate::VERSION, "signedIn": self.device.is_some(), "sharedOnly": self.shared_only,
             "status": control_text(hwnd, 1004), "account": if signed { control_text(hwnd, 1000) } else { "Signed out".into() },
+            "accountName": if account.is_some() { account_name.or(role) } else { None }, "accountMode": account_mode,
+            "studentId": if role == Some("Student") { self.profile.as_ref().and_then(|profile| profile.student_id.as_deref()) } else { None },
+            "canReviewStage": can_review_stage, "hasWorkspace": approved && !projects.is_empty(),
             "folder": if approved { control_text(hwnd, 1003) } else { String::new() },
             "apps": apps, "controls": controls, "canApps": can_apps, "installing": self.installing,
             "projects": projects, "selectedProject": if approved { selected.map(|project| project.id) } else { None },
@@ -1142,6 +1155,11 @@ Publisher
                 SignIn(false) if self.smoke => self.smoke_complete = true,
                 _ if self.smoke => {}
                 Changelog => { ask(hwnd, &format!("TTA Classroom {}", crate::VERSION), crate::CHANGELOG, 0x40); }
+                Help => {
+                    if let Err(error) = browser("https://pilot.thetechacademy.net/ct183/desktop/") {
+                        self.status(hwnd, &error);
+                    }
+                }
                 _ if self.busy => {}
                 SignIn(remember) => {
                     unsafe { SendMessageW(ctrl(hwnd, ID_REMEMBER), 0xf1, remember as usize, 0); }

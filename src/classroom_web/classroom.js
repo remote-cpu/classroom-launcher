@@ -6,7 +6,7 @@
   let tab = "store";
   let appTab = "store";
   let selected = "";
-  function send(type, value = undefined) {
+  function send(type, value) {
     window.ipc?.postMessage(JSON.stringify({ type, value }));
   }
   function element(tag, text, className) {
@@ -27,74 +27,105 @@
     return item;
   }
   function showPanel() {
-    const apps = tab === "store" || tab === "library";
+    const apps = tab !== "coding";
     byId("apps").hidden = !apps;
-    byId("coding").hidden = tab !== "coding";
-    byId("account").hidden = tab !== "account";
-    byId("apps-title").textContent = tab === "library" ? "Library" : "TTA Store";
-    for (const button of document.querySelectorAll("[data-panel]")) {
+    byId("coding").hidden = apps;
+    byId("apps-title").textContent = tab === "library" ? "My Library" : "TTA Store";
+    byId("apps-subtitle").textContent = tab === "library"
+      ? "Open the apps you’ve added on this PC."
+      : "Discover school-approved apps for Windows.";
+    byId("search").placeholder = tab === "library" ? "Search My Library" : "Search the TTA Store";
+    for (const button of document.querySelectorAll("nav [data-panel]")) {
       button.setAttribute("aria-current", button.dataset.panel === tab ? "page" : "false");
     }
+  }
+  function action(label, app, action, primary, disabled) {
+    const button = element("button", label, primary ? "primary" : undefined);
+    button.type = "button";
+    button.dataset.appId = app.id;
+    button.dataset.appAction = action;
+    button.disabled = disabled;
+    return button;
   }
   function renderApps() {
     const list = byId("app-list");
     const details = byId("details");
-    const focused = document.activeElement?.closest("button[data-app]")?.dataset.app;
-    const focusedAction = document.activeElement?.closest("button[data-app-action]")?.dataset.appAction;
+    const active = document.activeElement;
+    const focusedApp = active?.dataset.app;
+    const focusedId = active?.dataset.appId;
+    const focusedAction = active?.dataset.appAction;
+    const wasDetail = active && details.contains(active);
     const search = byId("search").value.trim().toLocaleLowerCase();
-    const available = state.apps
-      .filter(app => (tab !== "library" || (app.member && app.installed))
-        && (!search || [app.name, app.description].some(text => text.toLocaleLowerCase().includes(search))));
+    const available = state.apps.filter(app => (tab !== "library" || (app.member && app.installed))
+      && (!search || [app.name, app.description].some(text => text.toLocaleLowerCase().includes(search))));
     byId("app-count").textContent = available.length + (available.length === 1 ? " app" : " apps");
     if (!available.some(app => app.id === selected)) selected = available[0]?.id || "";
     const scroll = list.scrollTop;
     list.replaceChildren();
-    details.replaceChildren();
+    details.replaceChildren(element("p", "App details", "overline"));
     for (const app of available) {
-      const row = element("li");
-      const button = element("button");
-      button.type = "button";
-      button.dataset.app = app.id;
-      button.setAttribute("aria-pressed", String(app.id === selected));
-      const labels = element("span");
-      labels.append(element("span", app.name, "title"),
-        element("span", app.installed ? (app.version ? "Installed · " + app.version : "Installed") : "Available", "tile-status"));
-      button.append(icon(app), labels);
-      row.append(button);
+      const row = element("li", undefined, "app-row" + (app.id === selected ? " is-selected" : ""));
+      const labels = element("span", undefined, "row-text");
+      labels.append(element("span", app.name, "title"), element("span", app.description, "tile-status"));
+      row.append(icon(app), labels);
+      if (app.member && app.installed) {
+        const open = action("Open", app, "open", true, !state.canApps);
+        open.setAttribute("aria-label", "Open " + app.name);
+        row.append(open);
+        if (!wasDetail && focusedId === app.id && focusedAction === "open" && !open.disabled) {
+          queueMicrotask(() => open.focus({ preventScroll: true }));
+        }
+      }
+      const view = element("button", "Details");
+      view.type = "button";
+      view.dataset.app = app.id;
+      view.setAttribute("aria-label", "Details for " + app.name);
+      view.setAttribute("aria-controls", "details");
+      view.setAttribute("aria-pressed", String(app.id === selected));
+      row.append(view);
       list.append(row);
-      if (focused === app.id) button.focus({ preventScroll: true });
+      if (focusedApp === app.id) view.focus({ preventScroll: true });
     }
     list.scrollTop = scroll;
     const app = available.find(entry => entry.id === selected);
     if (!app) {
       details.append(element("p", search ? "No apps match your search."
-        : tab === "library" ? "Your Library is empty. Install or add apps from the TTA Store."
+        : tab === "library" ? "Install or add apps from the TTA Store to start your Library."
         : "No approved apps are currently available."));
       return;
     }
-    details.append(icon(app), element("h2", app.name), element("p", app.description));
+    details.append(element("h2", app.name), element("p", app.description));
     if (app.installed) {
-      const version = app.version ? "Installed version " + app.version : "Installed version unknown";
-      details.append(element("p", app.update && app.latest ? version + " · Update " + app.latest + " available" : version));
+      details.append(element("p", app.version ? "Installed · " + app.version : "Installed · Version unknown", "detail-install"));
+    }
+    if (app.update && app.latest) {
+      details.append(element("p", "Version " + app.latest + " is available", "detail-update"));
     }
     const actions = element("div", undefined, "actions");
-    function appAction(action, label, primary, disabled) {
-      const button = element("button", label, primary ? "primary" : undefined);
-      button.type = "button";
-      button.dataset.appAction = action;
-      button.disabled = disabled;
+    function detailAction(name, label, primary, disabled) {
+      const button = action(label, app, name, primary, disabled);
       actions.append(button);
-      if (focusedAction === action && !disabled) queueMicrotask(() => button.focus({ preventScroll: true }));
+      if (wasDetail && focusedId === app.id && focusedAction === name && !disabled) {
+        queueMicrotask(() => button.focus({ preventScroll: true }));
+      }
     }
     if (app.installed) {
-      appAction(app.member ? "open" : "add", app.member ? "Open" : "Add to Library", true, !state.canApps);
-      if (app.update) appAction("update", "Update", false, !state.canApps);
+      detailAction(app.member ? "open" : "add", app.member ? "Open" : "Add to Library", true, !state.canApps);
+      if (app.update) detailAction("update", "Update", false, !state.canApps);
     } else {
-      appAction("install", state.installing === app.id ? "Installing…" : "Install", true,
+      detailAction("install", state.installing === app.id ? "Installing…" : "Install", true,
         !state.canApps || Boolean(state.installing));
-      appAction("add", "Locate installed app…", false, !state.canApps || state.installing === app.id);
+      detailAction("add", "Locate installed app…", false, !state.canApps || state.installing === app.id);
     }
     details.append(actions);
+    if (app.id === "opencode" && state.projects.length) {
+      const coding = element("div", undefined, "detail-coding");
+      const button = element("button", "Coding workspace…");
+      button.type = "button";
+      button.dataset.panel = "coding";
+      coding.append(button, element("p", "Edit and test in a local folder. Choose when to stage a VPS preview."));
+      details.append(coding);
+    }
   }
   function options(node, values, value, empty) {
     const records = values.map(text => [text, text]);
@@ -108,22 +139,33 @@
   window.renderClassroom = next => {
     const changedUser = Boolean(state?.signedIn) !== next.signedIn;
     const assetsChanged = !state || changedUser || state.canApps !== next.canApps
-      || state.installing !== next.installing || JSON.stringify(state.apps) !== JSON.stringify(next.apps);
+      || state.installing !== next.installing || state.projects.length !== next.projects.length
+      || JSON.stringify(state.apps) !== JSON.stringify(next.apps);
     state = next;
-    byId("version").textContent = "Version " + next.version;
+    for (const version of document.querySelectorAll(".version")) version.textContent = "Classroom " + next.version;
     byId("sign-in").hidden = next.signedIn;
+    byId("login-bar").hidden = next.signedIn;
+    byId("login-status").hidden = next.signedIn;
     byId("classroom").hidden = !next.signedIn;
     byId("remember-row").hidden = next.sharedOnly;
     byId("device-tip").textContent = next.sharedOnly
       ? "Shared PC. Classroom will forget this session when you sign out."
       : "For a shared PC, leave this box unchecked.";
-    byId("status").textContent = next.status;
-    byId("identity").textContent = next.signedIn ? next.account : "";
+    byId("status").textContent = next.signedIn ? "" : next.status;
+    byId("signed-status").textContent = next.signedIn ? next.status : "";
+    byId("identity").textContent = next.signedIn ? (next.accountName || next.account) : "";
+    byId("student-id").textContent = next.signedIn && next.studentId ? "Student ID " + next.studentId : "";
+    byId("account-mode").textContent = next.signedIn ? (next.accountMode || "") : "";
     byId("folder").textContent = next.signedIn ? next.folder : "";
     byId("remember").disabled = !next.controls["sign-in"];
     for (const button of document.querySelectorAll("[data-command]")) {
       button.disabled = !next.controls[button.dataset.command];
+      if (button.dataset.command === "stage") button.hidden = !next.canReviewStage;
+      if (button.dataset.command === "workspace") button.hidden = !(next.hasWorkspace ?? next.controls.workspace);
     }
+    const railCoding = document.querySelector(".rail [data-panel=coding]");
+    railCoding.hidden = !next.projects.length;
+    byId("projects-title").parentElement.hidden = !(next.hasWorkspace ?? next.controls.workspace) && !next.projects.length;
     if (!next.signedIn && changedUser) byId("remember").checked = false;
     if (changedUser) {
       tab = appTab = "store";
@@ -148,16 +190,16 @@
     byId("project").disabled = !next.canSelectProject;
     byId("model").disabled = !next.canSelectModel;
     showPanel();
-    if (assetsChanged) renderApps();
+    if (assetsChanged && tab !== "coding") renderApps();
   };
   document.addEventListener("click", event => {
     const button = event.target.closest("button");
     if (!button || button.disabled || !event.isTrusted) return;
-    const { command, panel, app, appAction } = button.dataset;
+    const { command, panel, app, appAction, appId } = button.dataset;
     if (command) {
       send(command, command === "sign-in" ? byId("remember").checked : undefined);
     } else if (panel && state?.signedIn) {
-      tab = panel;
+      tab = panel === "back" ? appTab : panel;
       showPanel();
       if (tab === "store" || tab === "library") {
         if (tab !== appTab) {
@@ -166,12 +208,16 @@
           selected = "";
         }
         renderApps();
+        document.querySelector('nav button[aria-current="page"]')?.focus();
+      } else {
+        byId("coding").querySelector(".back").focus();
       }
     } else if (app) {
       selected = app;
       renderApps();
-    } else if (appAction && selected) {
-      send("app", { id: selected, action: appAction });
+      if (matchMedia("(max-width: 720px)").matches) byId("details").focus();
+    } else if (appAction && appId) {
+      send("app", { id: appId, action: appAction });
     }
   });
   byId("search").addEventListener("input", () => state?.signedIn && renderApps());
