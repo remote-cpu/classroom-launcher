@@ -305,6 +305,34 @@ fn read_path(buffer: &[u16]) -> PathBuf {
     OsString::from_wide(&buffer[..end]).into()
 }
 
+/// Appearance: "<style>-<mode>", style adult|kids, mode auto|light|dark.
+/// "style-mode" or "style-mode-artwork", e.g. "kids-dark-scifi".
+fn valid_theme(theme: &str) -> bool {
+    let mut parts = theme.split('-');
+    matches!(parts.next(), Some("adult" | "kids"))
+        && matches!(parts.next(), Some("auto" | "light" | "dark"))
+        && parts.next().map_or(true, |art| matches!(art, "none" | "game" | "movies" | "cartoon" | "scifi" | "bangladesh" | "ocean" | "aurora" | "waves" | "mountains" | "dhaka" | "teagarden" | "circuit" | "dinosaurs" | "jungle" | "candy"))
+        && parts.next().is_none()
+}
+fn theme_file() -> Option<PathBuf> {
+    crate::identity::storage_root().ok().map(|root| root.join("ui-theme.txt"))
+}
+fn load_theme() -> String {
+    theme_file().and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.trim().to_owned()).filter(|theme| valid_theme(theme))
+        .unwrap_or_else(|| "adult-auto".into())
+}
+fn save_theme(theme: &str) {
+    if let Some(path) = theme_file() { let _ = crate::checkout::atomic(&path, theme); }
+}
+
+/// Codex keeps the user profile private on Windows, so projects live in
+/// a folder on the system drive instead, e.g. C:\TTA Projects\<project>.
+fn default_project_folder(project: &str) -> PathBuf {
+    let drive = std::env::var("SystemDrive").ok().filter(|drive| drive.len() == 2).unwrap_or_else(|| "C:".into());
+    PathBuf::from(format!("{drive}\\")).join("TTA Projects").join(project)
+}
+
 fn pick_folder(hwnd: Handle) -> Option<PathBuf> {
     let title = wide("Choose or create a local coding folder");
     let mut text = [0u16; 260];
@@ -355,6 +383,13 @@ enum Event {
     ModelOptions(u64, String, Result<Vec<String>, String>),
     CodexFinished(Result<String, String>),
     CodexEvent(crate::stock_codex::CodingEvent),
+    ChatDelta(u64, String),
+    ChatFinished(u64, Result<(), String>),
+    SelfTestProgress(String),
+    SelfTestDone(String, Option<PathBuf>),
+    ReportInbox(bool),
+    ReportSent(Result<String, String>),
+    OwnKeySaved(&'static str, Result<String, String>),
     ComponentProgress(String),
     ComponentsFinished(Result<PathBuf, String>),
     SetupPhase(Session, &'static str),
@@ -369,6 +404,27 @@ enum AppAction { Open, Add, Install, Update, Details, Coding }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LibraryTab { Store, Library }
+
+/// "Ask TTA AI": a plain question-and-answer conversation, no files.
+#[derive(Default)]
+struct AskChat {
+    messages: Vec<(bool, String)>,
+    partial: String,
+    running: bool,
+    consented: bool,
+    turn: u64,
+    /// Set once the conversation is saved to the history.
+    id: Option<String>,
+}
+
+/// Recent Chat and Code work for the Home page, filled in as it is needed.
+#[derive(Default)]
+struct RecentWork {
+    owner: Option<String>,
+    chats: Vec<crate::history::Conversation>,
+    code_key: Option<(String, PathBuf)>,
+    code: Vec<crate::stock_codex::CodeSession>,
+}
 
 struct CodexChat {
     project: String,
@@ -398,9 +454,23 @@ struct Window {
     loading_models: bool,
     codex_open: bool,
     codex_chat: Option<CodexChat>,
+    ask: AskChat,
+    codex_consented: bool,
+    hosted_launch_consent: bool,
+    theme: String,
+    recent: std::cell::RefCell<RecentWork>,
+    /// Web pages found in the coding folder, refreshed at most every two seconds.
+    pages: std::cell::RefCell<(PathBuf, Option<std::time::Instant>, Vec<(String, u64)>)>,
+    self_testing: bool,
+    /// The portal window as it looked when Report a problem was opened.
+    snapshot: Option<Vec<u8>>,
+    /// The TTA report inbox answered, so reports can also be sent to TTA.
+    report_inbox: bool,
     installing_components: bool,
     component_progress: String,
     components_ready: bool,
+    setup_running: bool,
+    setup_status: String,
     web: Option<web::View>,
     web_ready: bool,
     smoke_complete: bool,
@@ -441,9 +511,20 @@ impl Window {
             loading_models: false,
             codex_open: false,
             codex_chat: None,
+            ask: AskChat::default(),
+            codex_consented: false,
+            hosted_launch_consent: false,
+            theme: load_theme(),
+            recent: Default::default(),
+            pages: Default::default(),
+            self_testing: false,
+            snapshot: None,
+            report_inbox: false,
             installing_components: false,
             component_progress: String::new(),
             components_ready: crate::components::codex_cli_available(),
+            setup_running: false,
+            setup_status: String::new(),
             web: None,
             web_ready: false,
             smoke_complete: false,
@@ -498,6 +579,10 @@ impl Window {
     }
     fn clear_app_access(&mut self) {
         self.codex_chat = None;
+        // A new turn number makes any answer still streaming for the old account land nowhere.
+        self.ask = AskChat { turn: self.ask.turn + 1, ..AskChat::default() };
+        self.codex_consented = false;
+        *self.recent.borrow_mut() = RecentWork::default();
         self.approved = false;
         self.verified = false;
         self.members.clear();
@@ -673,6 +758,7 @@ impl Window {
             }
         }
         self.show_folder(hwnd);
+        self.restore_folder(hwnd);
     }
     fn selected_project(&self, hwnd: Handle) -> Option<Project> {
         let index = unsafe { SendMessageW(ctrl(hwnd, ID_COMBO), 0x0147, 0, 0) };
@@ -683,6 +769,241 @@ impl Window {
     }
     fn folder_for(&self, id: &str) -> Option<PathBuf> {
         self.folder.as_ref().filter(|(project, _)| project == id).map(|(_, folder)| folder.clone())
+    }
+    fn selected_folder(&self, hwnd: Handle) -> Option<PathBuf> {
+        self.selected_project(hwnd).and_then(|project| self.folder_for(&project.id))
+    }
+    /// Pick up the folder remembered on this private PC for the selected project.
+    fn restore_folder(&mut self, hwnd: Handle) {
+        let Some(project) = self.selected_project(hwnd) else { return; };
+        if self.folder_for(&project.id).is_some() { return; }
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
+        if let Ok(Some(folder)) = coding::remembered_folder(&device, &project.id) {
+            self.folder = Some((project.id, folder));
+            self.show_folder(hwnd);
+        }
+    }
+    fn set_folder(&mut self, hwnd: Handle, project: &str, folder: PathBuf) {
+        if let Some(device) = self.device.clone().filter(|device| device.active()) {
+            let _ = coding::remember_folder(&device, project, &folder);
+        }
+        if !self.codex_open && self.codex_chat.as_ref().is_some_and(|chat| chat.project == project && chat.folder != folder) {
+            self.codex_chat = None;
+        }
+        self.folder = Some((project.to_owned(), folder));
+        self.show_folder(hwnd);
+    }
+    /// One click: install Codex if needed, pick the approved project and
+    /// create a project folder Codex is allowed to use.
+    fn run_setup(&mut self, hwnd: Handle) {
+        if self.codex_open || self.editor_open { return; }
+        self.setup_running = true;
+        if !self.components_ready {
+            if !self.installing_components {
+                self.setup_status = "Installing the coding assistant…".into();
+                self.install_codex(hwnd);
+            }
+            return; // Continues when the install finishes.
+        }
+        let Some(project) = self.selected_project(hwnd).filter(|project| {
+            ["read", "write", "infer"].iter().all(|permission| project.permissions.contains(*permission))
+        }) else {
+            self.setup_running = false;
+            self.setup_status.clear();
+            self.status(hwnd, if self.projects.is_empty() {
+                "Your school has not approved a coding project for this account yet."
+            } else { "Choose your project, then choose Set up everything again." });
+            return;
+        };
+        self.restore_folder(hwnd);
+        if self.folder_for(&project.id).is_none() {
+            let folder = default_project_folder(&project.id);
+            if std::fs::create_dir_all(&folder).is_err() {
+                self.setup_running = false;
+                self.setup_status.clear();
+                self.status(hwnd, &format!("Classroom could not create {}. Choose another folder.", folder.display()));
+                return;
+            }
+            self.set_folder(hwnd, &project.id, folder);
+        }
+        self.setup_running = false;
+        self.setup_status.clear();
+        self.status(hwnd, "This PC is ready. Open Code to start building.");
+    }
+    fn ask_prompt(&mut self, hwnd: Handle, prompt: String) {
+        let prompt = prompt.trim().to_owned();
+        if self.ask.running || prompt.is_empty() || prompt.len() > crate::onboarding_ui::MAX_PROMPT_BYTES { return; }
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
+        let Some(project) = self.selected_project(hwnd)
+            .filter(|project| ["read", "infer"].iter().all(|permission| project.permissions.contains(*permission))) else {
+            self.status(hwnd, "Chat needs a project your school approved for TTA AI. Ask your teacher.");
+            return;
+        };
+        if !self.ask.consented {
+            // The web interface asks first and sends chat-consent before the question.
+            self.status(hwnd, "Confirm the TTA AI notice to send your question.");
+            return;
+        }
+        let history = self.ask.messages.iter()
+            .filter(|(user, text)| *user || !text.starts_with('\u{26a0}')).cloned().collect::<Vec<_>>();
+        self.ask.messages.push((true, prompt.clone()));
+        self.ask.running = true;
+        self.ask.partial.clear();
+        self.ask.turn += 1;
+        let (turn, tx, staff) = (self.ask.turn, self.sender.clone(), device.role() == Role::Staff);
+        thread::spawn(move || {
+            let result = crate::stock_codex::chat_turn(&device, &project.id, &history, &prompt, staff, |text| {
+                let _ = tx.send(Event::ChatDelta(turn, text.to_owned()));
+            });
+            let _ = tx.send(Event::ChatFinished(turn, result));
+        });
+    }
+    /// Loads this account's saved chats the first time they are needed.
+    fn recent_for(&self, device: &NativeDevice) -> std::cell::RefMut<'_, RecentWork> {
+        let mut recent = self.recent.borrow_mut();
+        let owner = format!("{}:{}", device.role().name(), device.seat());
+        if recent.owner.as_deref() != Some(owner.as_str()) {
+            *recent = RecentWork { chats: crate::history::load(device), owner: Some(owner), ..RecentWork::default() };
+        }
+        recent
+    }
+
+    fn save_chat(&mut self, hwnd: Handle) {
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
+        if !self.ask.messages.iter().any(|(mine, _)| *mine) { return; }
+        let project = self.selected_project(hwnd).map(|project| project.id).unwrap_or_default();
+        let id = self.ask.id.get_or_insert_with(crate::history::new_id).clone();
+        let conversation = crate::history::Conversation {
+            id, project, title: crate::history::title(&self.ask.messages),
+            updated: crate::history::now(), messages: self.ask.messages.clone(),
+        };
+        let mut recent = self.recent_for(&device);
+        crate::history::upsert(&mut recent.chats, conversation);
+        crate::history::save(&device, &recent.chats);
+    }
+
+    fn open_saved_chat(&mut self, id: &str) {
+        if self.ask.running { return; }
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
+        let saved = self.recent_for(&device).chats.iter().find(|chat| chat.id == id).cloned();
+        if let Some(chat) = saved {
+            self.ask = AskChat { messages: chat.messages, consented: self.ask.consented, turn: self.ask.turn + 1,
+                id: Some(chat.id), ..AskChat::default() };
+        }
+    }
+
+    fn forget_chat(&mut self, id: &str) {
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
+        let mut recent = self.recent_for(&device);
+        recent.chats.retain(|chat| chat.id != id);
+        crate::history::save(&device, &recent.chats);
+        drop(recent);
+        if self.ask.id.as_deref() == Some(id) { self.ask.id = None; }
+    }
+
+    /// Reopens a saved Codex conversation so the next message continues it.
+    fn open_saved_code(&mut self, hwnd: Handle, id: &str) {
+        if self.codex_open || self.editor_open || self.installing_components { return; }
+        if !self.codex_consented { self.status(hwnd, "Confirm the TTA AI notice to continue this project."); return; }
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
+        let (Some(project), Some(folder)) = (self.selected_project(hwnd), self.selected_folder(hwnd)) else {
+            self.status(hwnd, "Choose your project folder first: Setup & repair.");
+            return;
+        };
+        if !["read", "write", "infer"].iter().all(|permission| project.permissions.contains(*permission)) { return; }
+        let session = self.recent_code(&device, &project.id, &folder).into_iter().find(|session| session.id == id);
+        let Some(session) = session else { self.status(hwnd, "That coding conversation is no longer saved on this PC."); return; };
+        let mut output = String::new();
+        for (mine, text) in &session.transcript {
+            crate::onboarding_ui::append(&mut output, &if *mine { format!("You: {text}") } else { text.clone() });
+        }
+        self.codex_chat = Some(CodexChat {
+            project: project.id, folder, session: Some(session.id), output,
+            sent_prompt: String::new(), restore_prompt: None,
+        });
+        self.status(hwnd, "Your earlier coding conversation is open. Send a message to continue it.");
+    }
+
+    fn recent_code(&self, device: &NativeDevice, project: &str, folder: &std::path::Path) -> Vec<crate::stock_codex::CodeSession> {
+        let mut recent = self.recent_for(device);
+        let key = (project.to_owned(), folder.to_owned());
+        if recent.code_key.as_ref() != Some(&key) {
+            recent.code = crate::stock_codex::recent_sessions(device, project, folder, 8);
+            recent.code_key = Some(key);
+        }
+        recent.code.clone()
+    }
+
+    /// The Home page's "Pick up where you left off" lists.
+    fn recent_json(&self, hwnd: Handle) -> serde_json::Value {
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return serde_json::json!(null) };
+        let code = match (self.selected_project(hwnd), self.selected_folder(hwnd)) {
+            (Some(project), Some(folder)) => self.recent_code(&device, &project.id, &folder),
+            _ => Vec::new(),
+        };
+        let chats = self.recent_for(&device).chats.iter().take(8).map(|chat| serde_json::json!({
+            "id": chat.id, "title": chat.title, "updated": chat.updated,
+            "preview": chat.messages.iter().rev().find(|(mine, _)| !*mine).map(|(_, text)| text.chars().take(140).collect::<String>()),
+            "count": chat.messages.len(),
+        })).collect::<Vec<_>>();
+        let code = code.iter().map(|session| serde_json::json!({
+            "id": session.id, "title": session.title, "updated": session.updated,
+            "preview": session.transcript.iter().rev().find(|(mine, _)| !*mine).map(|(_, text)| text.chars().take(140).collect::<String>()),
+            "count": session.transcript.len(),
+        })).collect::<Vec<_>>();
+        serde_json::json!({ "chats": chats, "code": code, "saved": device.remembered(),
+            "openChat": self.ask.id, "openCode": self.codex_chat.as_ref().and_then(|chat| chat.session.clone()) })
+    }
+
+    /// Runs Chat and Code end to end with this sign-in and opens the report.
+    fn run_self_test(&mut self, hwnd: Handle) {
+        if self.self_testing || self.codex_open { return; }
+        let Some(device) = self.device.clone().filter(|device| device.active()) else {
+            self.status(hwnd, "Sign in before running the self-test.");
+            return;
+        };
+        self.self_testing = true;
+        self.status(hwnd, "Quick self-test started. It takes about a minute and uses about 3 TTA AI requests.");
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let progress = tx.clone();
+            let report = crate::self_test::run(&device, false, |text| { let _ = progress.send(Event::SelfTestProgress(text.to_owned())); });
+            let _ = tx.send(Event::SelfTestDone(report.summary(), report.path.clone()));
+        });
+    }
+    /// The folder the Code tab is working in.
+    fn code_folder(&self, hwnd: Handle) -> Option<PathBuf> {
+        self.codex_chat.as_ref().map(|chat| chat.folder.clone()).or_else(|| self.selected_folder(hwnd))
+    }
+    fn web_pages(&self, folder: &std::path::Path) -> Vec<(String, u64)> {
+        let mut cache = self.pages.borrow_mut();
+        let fresh = cache.0 == folder && cache.1.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2));
+        if !fresh {
+            *cache = (folder.to_path_buf(), Some(std::time::Instant::now()), crate::web_pages::find(folder));
+        }
+        cache.2.clone()
+    }
+    fn open_page(&mut self, hwnd: Handle, relative: &str) {
+        let Some(page) = self.code_folder(hwnd).and_then(|folder| crate::web_pages::resolve(&folder, relative)) else {
+            self.status(hwnd, "That page is no longer in your project folder.");
+            return;
+        };
+        let opened = unsafe {
+            ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&page.display().to_string()).as_ptr(), null(), null(), 1)
+        };
+        if opened as usize <= 32 {
+            self.status(hwnd, "Windows could not open the page in your browser.");
+        }
+    }
+    fn open_project_folder(&mut self, hwnd: Handle) {
+        match self.selected_folder(hwnd) {
+            Some(folder) if folder.is_dir() => {
+                if std::process::Command::new("explorer.exe").arg(&folder).spawn().is_err() {
+                    self.status(hwnd, "Windows could not open the project folder.");
+                }
+            }
+            _ => self.status(hwnd, "The project folder is missing. Choose Setup & repair."),
+        }
     }
     fn show_folder(&self, hwnd: Handle) {
         let folder = self.selected_project(hwnd).and_then(|project| self.folder_for(&project.id));
@@ -705,7 +1026,9 @@ impl Window {
             for alias in &self.hosted_models {
                 SendMessageW(combo, 0x0143, 0, wide(alias).as_ptr() as isize);
             }
-            SendMessageW(combo, 0x014e, 0, 0);
+            // Auto lets the TTA gateway choose the best approved model for each request.
+            let auto = self.hosted_models.iter().position(|alias| alias == "Auto").map_or(0, |index| index + 1);
+            SendMessageW(combo, 0x014e, auto, 0);
         }
     }
     fn load_models(&mut self, hwnd: Handle) {
@@ -1012,15 +1335,24 @@ Publisher
             let Some(alias) = self.hosted_models.get(index as usize - 1) else {
                 return;
             };
-            let prompt=format!("Allow {alias} to process this project’s prompts and selected tool outputs in a separate hosted session?");
-            if ask(hwnd, "Confirm hosted AI", &prompt, 0x124) != 6 {
-                return;
+            if self.web.is_some() {
+                // The page shows its own notice and sends opencode-consent just before this launch.
+                if !std::mem::take(&mut self.hosted_launch_consent) {
+                    self.status(hwnd, "Confirm the hosted AI notice to open OpenCode with this model.");
+                    return;
+                }
+            } else {
+                let prompt=format!("Allow {alias} to process this project’s prompts and selected tool outputs in a separate hosted session?");
+                if ask(hwnd, "Confirm hosted AI", &prompt, 0x124) != 6 {
+                    return;
+                }
             }
             model = Some(alias.clone());
         }
-        // A hosted selection and its consent apply only to this launch.
+        // Consent applies only to this launch; the list goes back to the default (Auto when offered).
+        let auto = self.hosted_models.iter().position(|alias| alias == "Auto").map_or(0, |index| index + 1);
         unsafe {
-            SendMessageW(ctrl(hwnd, ID_MODEL), 0x014e, 0, 0);
+            SendMessageW(ctrl(hwnd, ID_MODEL), 0x014e, auto, 0);
         }
         self.busy = true;
         self.status(
@@ -1170,7 +1502,14 @@ Publisher
             Role::Staff => "Allow the scoped TTA gateway to send your prompts and relevant tool output to hosted Claude for this session? Project files are staged only when you explicitly choose to stage them.",
             Role::Student => "Student Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
         };
-        if ask(hwnd, "Open Codex with TTA AI", disclosure, 0x124) != 6 { return; }
+        if !self.codex_consented {
+            // The web interface shows its own notice and sends codex-consent first.
+            if self.web.is_some() || ask(hwnd, "Open Codex with TTA AI", disclosure, 0x124) != 6 {
+                self.status(hwnd, "Confirm the TTA AI notice to start Codex.");
+                return;
+            }
+            self.codex_consented = true;
+        }
         self.folder = Some((project.id.clone(), folder.clone()));
         self.show_folder(hwnd);
         self.codex_chat = Some(CodexChat {
@@ -1224,17 +1563,33 @@ Publisher
             };
             (action, allowed)
         }).chain([("changelog", true), ("help", true),
+            ("setup", approved && !self.busy && !self.codex_open && !self.editor_open
+                && !self.installing_components && !self.setup_running),
+            ("open-folder", approved && selected.as_ref().is_some_and(|project| self.folder_for(&project.id).is_some())),
+            ("coding-prompt", approved && self.components_ready && !self.codex_open && !self.editor_open
+                && !self.installing_components
+                && selected.as_ref().is_some_and(|project| self.folder_for(&project.id).is_some())),
+            ("chat-prompt", approved && !self.ask.running
+                && selected.as_ref().is_some_and(|project| ["read", "infer"].iter().all(|permission| project.permissions.contains(*permission)))),
+            ("chat-clear", approved && !self.ask.running && !self.ask.messages.is_empty()),
             ("install-codex", !self.installing_components && !self.codex_open),
             ("close-codex", !self.codex_open && self.codex_chat.is_some()),
+            ("open-diagnostics", true),
+            ("report-problem", true),
+            ("run-self-test", approved && !self.self_testing && !self.codex_open && self.components_ready),
         ]).collect::<std::collections::BTreeMap<_, _>>();
         let apps = if approved {
             self.entries.iter().map(|(app, status)| {
                 let key = library::app_icon_key(app);
                 serde_json::json!({
-                    "id": app.id, "name": app.title, "description": app.description,
+                    "id": app.id, "name": app.title,
+                    "description": if key == "codex" { "Coding assistant, built into Classroom" } else { app.description.as_str() },
                     "icon": crate::app_icons::png(key).map(|_| key), "member": self.is_member(app),
                     "installed": status.path.is_some(), "version": status.installed_version,
                     "latest": status.latest_version, "update": status.update_available,
+                    "web": library::is_web_app(app),
+                    // Classroom installs and runs the Codex CLI itself (Code tab).
+                    "builtIn": key == "codex",
                 })
             }).collect::<Vec<_>>()
         } else { Vec::new() };
@@ -1265,15 +1620,32 @@ Publisher
             "accountName": if account.is_some() { account_name.or(role) } else { None }, "accountMode": account_mode,
             "studentId": if role == Some("Student") { self.profile.as_ref().and_then(|profile| profile.student_id.as_deref()) } else { None },
             "canReviewStage": can_review_stage, "hasWorkspace": approved && !projects.is_empty(),
-            "folder": if approved { control_text(hwnd, 1003) } else { String::new() },
+            "folder": if approved { selected.as_ref().and_then(|project| self.folder_for(&project.id))
+                .map(|folder| folder.display().to_string()).unwrap_or_default() } else { String::new() },
+            "defaultFolder": if approved { selected.as_ref().map(|project| default_project_folder(&project.id).display().to_string()) } else { None },
+            "ready": {"tools": self.components_ready, "project": setup[2], "folder": setup[3]},
+            "setupRunning": self.setup_running,
+            "recent": if approved { self.recent_json(hwnd) } else { serde_json::json!(null) },
+            "theme": self.theme, "chatConsented": self.ask.consented, "codexConsented": self.codex_consented,
+            "hostedModel": role == Some("Staff"),
+            "chat": if approved { Some(serde_json::json!({
+                "messages": self.ask.messages.iter().map(|(user, text)| serde_json::json!({"me": user, "text": text})).collect::<Vec<_>>(),
+                "partial": self.ask.partial, "running": self.ask.running,
+            })) } else { None },
+            "setupStatus": if self.installing_components { self.component_progress.clone() } else { self.setup_status.clone() },
             "apps": apps, "controls": controls, "canApps": can_apps, "installing": self.installing,
             "projects": projects, "selectedProject": if approved { selected.map(|project| project.id) } else { None },
             "models": models, "selectedModel": selected_model, "canSelectProject": can_apps,
             "componentProgress": self.component_progress,
             "codex": if approved { self.codex_chat.as_ref().map(|chat| serde_json::json!({
                 "folder": chat.folder.display().to_string(), "output": chat.output, "running": self.codex_open,
-                "restorePrompt": chat.restore_prompt,
+                "restorePrompt": chat.restore_prompt, "preparing": chat.session.is_none(),
             })) } else { None },
+            "reportInbox": self.report_inbox,
+            "ownKeys": if role == Some("Staff") { Some(crate::own_keys::status()) } else { None },
+            "pages": if approved { self.code_folder(hwnd).filter(|folder| folder.is_dir())
+                .map(|folder| self.web_pages(&folder)).unwrap_or_default().into_iter()
+                .map(|(path, updated)| serde_json::json!({"path": path, "updated": updated})).collect::<Vec<_>>() } else { Vec::new() },
             "canSelectModel": can_apps && !self.loading_models && !self.hosted_models.is_empty(),
         });
         web.render(&state);
@@ -1286,6 +1658,8 @@ Publisher
             match command {
                 Ready => {
                     self.web_ready = true;
+                    let tx = self.sender.clone();
+                    thread::spawn(move || { let _ = tx.send(Event::ReportInbox(crate::stock_codex::report_inbox_live())); });
                     if let Some(web) = &self.web { web.invalidate(); }
                     if self.smoke {
                         self.web_render(hwnd);
@@ -1294,12 +1668,13 @@ Publisher
                 }
                 SignIn(false) if self.smoke => self.smoke_complete = true,
                 _ if self.smoke => {}
-                Changelog => { ask(hwnd, &format!("TTA Classroom {}", crate::VERSION), crate::CHANGELOG, 0x40); }
+                Changelog => { ask(hwnd, &format!("The Tech Academy AI Portal {}", crate::VERSION), crate::CHANGELOG, 0x40); }
                 Help => {
                     if let Err(error) = browser("https://pilot.thetechacademy.net/ct183/desktop/") {
                         self.status(hwnd, &error);
                     }
                 }
+                Theme(theme) => if valid_theme(&theme) { save_theme(&theme); self.theme = theme; },
                 _ if self.busy => {}
                 SignIn(remember) => {
                     unsafe { SendMessageW(ctrl(hwnd, ID_REMEMBER), 0xf1, remember as usize, 0); }
@@ -1318,6 +1693,7 @@ Publisher
                     if let Some(index) = position {
                         unsafe { SendMessageW(ctrl(hwnd, ID_COMBO), 0x014e, index, 0); }
                         self.show_folder(hwnd);
+                        self.restore_folder(hwnd);
                         self.load_models(hwnd);
                     }
                 }
@@ -1333,7 +1709,81 @@ Publisher
                 Stage => self.review_stage(hwnd),
                 Workspace => self.open_workspace(hwnd),
                 Codex => self.open_codex(hwnd),
-                CodingPrompt(prompt) => self.coding_prompt(hwnd, prompt),
+                Setup => self.run_setup(hwnd),
+                ChatConsent => self.ask.consented = true,
+                CodexConsent => self.codex_consented = true,
+                ChatPrompt(prompt) => self.ask_prompt(hwnd, prompt),
+                OpencodeConsent => self.hosted_launch_consent = true,
+                OpenChat(id) => self.open_saved_chat(&id),
+                ForgetChat(id) if !self.ask.running => self.forget_chat(&id),
+                OpenCodeSession(id) => self.open_saved_code(hwnd, &id),
+                ChatClear if !self.ask.running => self.ask = AskChat { turn: self.ask.turn + 1, consented: self.ask.consented, ..AskChat::default() },
+                OpenFolder => self.open_project_folder(hwnd),
+                OpenPage(page) => self.open_page(hwnd, &page),
+                RunSelfTest => self.run_self_test(hwnd),
+                ProblemSnapshot => self.snapshot = crate::feedback::capture(hwnd),
+                ReportProblem(report) => {
+                    let picture = if report.picture { self.snapshot.take() } else { None };
+                    self.snapshot = None;
+                    let role = match self.device.as_ref().map(|device| device.role()) {
+                        Some(Role::Staff) => "Staff",
+                        Some(_) => "Student",
+                        None => "Signed out",
+                    };
+                    match crate::feedback::save(&report.text, role, picture.as_deref()) {
+                        Ok(folder) => {
+                            let sending = report.send && self.report_inbox;
+                            let project = self.selected_project(hwnd).map(|project| project.id);
+                            match (sending, self.device.clone(), project) {
+                                (true, Some(device), Some(project)) => {
+                                    self.status(hwnd, "Problem report saved on this PC. Sending it to the TTA team…");
+                                    let body = crate::feedback::upload_body(&folder, role, &report.text);
+                                    let tx = self.sender.clone();
+                                    thread::spawn(move || {
+                                        let _ = tx.send(Event::ReportSent(crate::stock_codex::send_report(&device, &project, body)));
+                                    });
+                                }
+                                (true, _, _) => self.status(hwnd, "Problem report saved on this PC. Sign in and choose a project to send reports to TTA."),
+                                _ => self.status(hwnd, "Problem report saved on this PC. Nothing was sent anywhere."),
+                            }
+                            let _ = std::process::Command::new("explorer.exe").arg(&folder).spawn();
+                        }
+                        Err(error) => self.status(hwnd, &error),
+                    }
+                }
+                OwnKeySave(input) => match (self.device.as_ref().map(|device| device.role()), crate::own_keys::Provider::parse(&input.provider)) {
+                    (Some(Role::Staff), Some(provider)) => {
+                        self.status(hwnd, &format!("Checking your {} key with the provider…", provider.label()));
+                        let tx = self.sender.clone();
+                        thread::spawn(move || {
+                            let _ = tx.send(Event::OwnKeySaved(provider.label(), crate::own_keys::save(provider, &input.key)));
+                        });
+                    }
+                    _ => self.status(hwnd, "Own API keys are available to signed-in staff only."),
+                },
+                OwnKeyRemove(name) => match crate::own_keys::Provider::parse(&name).map(crate::own_keys::remove) {
+                    Some(Ok(())) => { self.status(hwnd, "Key removed from this PC. Code uses the TTA allowance."); self.web_render(hwnd); }
+                    Some(Err(error)) => self.status(hwnd, &error),
+                    None => {}
+                },
+                OwnKeyUse(name) if self.device.as_ref().is_some_and(|device| device.role() == Role::Staff) => {
+                    match crate::own_keys::choose(&name) {
+                        Ok(()) => {
+                            self.status(hwnd, if name == "tta" { "Code now uses the TTA allowance." } else { "Code now uses your own API key." });
+                            self.web_render(hwnd);
+                        }
+                        Err(error) => self.status(hwnd, &error),
+                    }
+                }
+                OpenDiagnostics => match crate::diagnostics::folder() {
+                    Some(folder) if std::process::Command::new("explorer.exe").arg(&folder).spawn().is_ok() => {}
+                    _ => self.status(hwnd, "Windows could not open the diagnostics folder."),
+                },
+                CodingPrompt(prompt) => {
+                    // The first message opens the session (with its consent prompt).
+                    if self.codex_chat.is_none() { self.open_codex(hwnd); }
+                    if self.codex_chat.is_some() { self.coding_prompt(hwnd, prompt); }
+                }
                 CloseCodex if !self.codex_open => self.codex_chat = None,
                 Opencode if !self.editor_open && !self.codex_open && self.selected_project(hwnd).is_some() => {
                     if let Some((app, _)) = self.entries.iter().find(|(app, _)| app.id == "opencode").cloned() {
@@ -1343,6 +1793,15 @@ Publisher
                 App(request) => {
                     let Some((app, status)) = self.entries.iter().find(|(app, _)| app.id == request.id).cloned() else { continue; };
                     use web::StoreAction::*;
+                    // Codex is built in: the page opens the Code tab, never a download.
+                    if library::app_icon_key(&app) == "codex" { continue; }
+                    if library::is_web_app(&app) {
+                        if matches!(request.action, Web) {
+                            if let Err(error) = browser(&app.publisher_url) { self.status(hwnd, &error); }
+                            else { self.status(hwnd, &format!("{} opened in your browser.", app.title)); }
+                        }
+                        continue;
+                    }
                     let action = match request.action {
                         Open if self.is_member(&app) && status.path.is_some() => AppAction::Open,
                         Add if !self.is_member(&app) || status.path.is_none() => AppAction::Add,
@@ -1364,9 +1823,13 @@ Publisher
             return;
         };
         if let Some(folder) = pick_folder(hwnd) {
-            self.folder = Some((project.id, folder));
-            self.show_folder(hwnd);
-            self.status(hwnd, "Local folder selected. Uploads require a separate explicit action.");
+            let home = std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()).map(PathBuf::from);
+            if home.is_some_and(|home| folder.starts_with(home)) {
+                self.status(hwnd, "Codex keeps your user folder private, so it cannot use Documents, Desktop or OneDrive. Choose a folder such as C:\\TTA Projects.");
+                return;
+            }
+            self.set_folder(hwnd, &project.id, folder);
+            self.status(hwnd, "Project folder saved. Files stay on this PC.");
             self.redraw(hwnd);
         }
     }
@@ -1379,7 +1842,8 @@ Publisher
                 Event::ModelOptions(request, _, _) if *request != self.model_request => continue,
                 _ => {}
             }
-            if !matches!(&event, Event::Finished(_, true) | Event::SetupPhase(..) | Event::SetupDone(..) | Event::ModelOptions(..) | Event::CodexFinished(..)) {
+            if !matches!(&event, Event::Finished(_, true) | Event::SetupPhase(..) | Event::SetupDone(..) | Event::ModelOptions(..) | Event::CodexFinished(..)
+                | Event::ChatDelta(..) | Event::ChatFinished(..) | Event::SelfTestProgress(..) | Event::SelfTestDone(..) | Event::ReportInbox(..) | Event::ReportSent(..) | Event::OwnKeySaved(..)) {
                 self.busy = false;
             }
             match event {
@@ -1489,6 +1953,7 @@ Publisher
                     if let Some(chat) = &mut self.codex_chat {
                         match result {
                             Ok(session) => {
+                                self.recent.borrow_mut().code_key = None;
                                 chat.session = Some(session);
                                 chat.sent_prompt.clear();
                                 self.status(hwnd, "Codex finished. Project files remain in your local folder.");
@@ -1502,6 +1967,35 @@ Publisher
                         }
                     }
                 }
+                Event::ChatDelta(turn, text) if turn == self.ask.turn => {
+                    if self.ask.partial.len() < 65_536 { self.ask.partial.push_str(&text); }
+                }
+                Event::SelfTestProgress(text) => self.status(hwnd, &text),
+                Event::ReportInbox(live) => { self.report_inbox = live; self.web_render(hwnd); }
+                Event::ReportSent(Ok(id)) => self.status(hwnd, &format!("Report sent to the TTA team (reference {id}). Thank you.")),
+                Event::ReportSent(Err(error)) => self.status(hwnd, &error),
+                Event::OwnKeySaved(label, Ok(model)) => {
+                    self.status(hwnd, &format!("Your {label} key works. Code now uses it with {model}; charges go to your own {label} account."));
+                    self.web_render(hwnd);
+                }
+                Event::OwnKeySaved(_, Err(error)) => { self.status(hwnd, &error); self.web_render(hwnd); }
+                Event::SelfTestDone(summary, report) => {
+                    self.self_testing = false;
+                    self.status(hwnd, &summary);
+                    if let Some(report) = report {
+                        let _ = std::process::Command::new("notepad.exe").arg(report).spawn();
+                    }
+                }
+                Event::ChatFinished(turn, result) if turn == self.ask.turn => {
+                    self.ask.running = false;
+                    let answer = std::mem::take(&mut self.ask.partial);
+                    if !answer.trim().is_empty() { self.ask.messages.push((false, answer)); }
+                    if let Err(error) = result {
+                        self.ask.messages.push((false, format!("\u{26a0} {error}")));
+                    }
+                    self.save_chat(hwnd);
+                }
+                Event::ChatDelta(..) | Event::ChatFinished(..) => {}
                 Event::ComponentProgress(progress) => {
                     self.component_progress = progress;
                     if self.web.is_none() { self.status(hwnd, &self.component_progress); }
@@ -1511,9 +2005,12 @@ Publisher
                     self.components_ready = crate::components::codex_cli_available();
                     self.component_progress = match result {
                         Ok(_) => "Codex CLI is ready.".into(),
-                        Err(error) => format!("{error} Choose Install / update Codex CLI to retry."),
+                        Err(error) => format!("{error} Choose Set up everything to retry."),
                     };
                     self.status(hwnd, &self.component_progress);
+                    if self.setup_running {
+                        if self.components_ready { self.run_setup(hwnd); } else { self.setup_running = false; }
+                    }
                 }
                 Event::ModelOptions(_, id, result) => {
                     self.loading_models = false;
@@ -1521,6 +2018,7 @@ Publisher
                         match result {
                             Ok(aliases)=>{
                                 let info=if aliases.is_empty() {"Private local Qwen is available for this workspace."}
+                                    else if aliases.iter().any(|alias| alias == "Auto") {"Auto is selected: TTA picks the best approved model for each request."}
                                     else {"Private local Qwen is selected. Approved hosted models are optional."};
                                 self.set_models(hwnd,aliases);
                                 self.status(hwnd,info);
@@ -1631,7 +2129,7 @@ fn populate(hwnd: Handle) {
     child(
         hwnd,
         "STATIC",
-        &format!("TTA Classroom  /  TTA Store  ·  {}", crate::VERSION),
+        &format!("The Tech Academy AI Portal  ·  {}", crate::VERSION),
         1001,
         191,
         22,
@@ -1990,7 +2488,7 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                             model.redraw(hwnd);
                         }
                         ID_REFRESH if model.installing.is_none()=>model.load_catalogue(hwnd),
-                        ID_CHANGELOG=>{ask(hwnd,&format!("TTA Classroom {}",crate::VERSION),crate::CHANGELOG,0x40);},
+                        ID_CHANGELOG=>{ask(hwnd,&format!("The Tech Academy AI Portal {}",crate::VERSION),crate::CHANGELOG,0x40);},
                         ID_STAGE=>model.review_stage(hwnd),
                         ID_STORE=>model.choose_tab(hwnd,LibraryTab::Store),
                         ID_LIBRARY=>model.choose_tab(hwnd,LibraryTab::Library),
@@ -2184,7 +2682,7 @@ unsafe fn restore_controls(hwnd: Handle) {
         }
         DestroyWindow(backing);
     }
-    SetWindowTextW(hwnd, wide("TTA Classroom — basic view (WebView2 unavailable)").as_ptr());
+    SetWindowTextW(hwnd, wide("The Tech Academy AI Portal — basic view (WebView2 unavailable)").as_ptr());
     InvalidateRect(hwnd, null(), 1);
 }
 
@@ -2221,7 +2719,7 @@ pub fn run() -> ResultText {
             let hwnd = CreateWindowExW(
                 0x10000,
                 class.as_ptr(),
-                wide("TTA Classroom").as_ptr(),
+                wide("The Tech Academy AI Portal").as_ptr(),
                 0x00cf0000,
                 i32::MIN,
                 i32::MIN,
@@ -2311,7 +2809,7 @@ pub fn run() -> ResultText {
         }
         if !smoke {
             if let Err(message) = &result {
-                ask(null_mut(), "TTA Classroom", message, 0x10);
+                ask(null_mut(), "The Tech Academy AI Portal", message, 0x10);
             }
         }
         result

@@ -1,118 +1,273 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-style="adult" data-mode="auto">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
-<title>TTA Classroom</title>
+<title>The Tech Academy AI Portal</title>
 <link rel="stylesheet" href="/classroom.css">
 <script defer src="/classroom.js"></script>
 </head>
 <body>
-<header class="bar" id="login-bar">
-  <img src="/brand.png" alt="The Tech Academy">
-  <div><strong>TTA Classroom</strong><small class="version"></small></div>
-  <button type="button" data-command="changelog">What’s new</button>
-</header>
-<main>
-  <section id="sign-in" class="welcome" aria-labelledby="welcome-title">
-    <div class="intro">
-      <p class="overline">The Tech Academy</p>
-      <h1 id="welcome-title">Welcome to<br>your Classroom.</h1>
-      <p>Find approved apps, open your Library and continue work in your own coding folder.</p>
+<!-- Signed out -->
+<main id="sign-in" class="welcome" aria-labelledby="welcome-title">
+  <div>
+    <div class="wordmark large">
+      <img src="/brand.png" alt="">
+      <span><span class="wm-top">The Tech Academy</span><span class="wm-main"><span class="wm-ai">AI</span> Portal</span></span>
     </div>
-    <div class="sign-card">
-      <h2>Sign in</h2>
-      <p>Use the Google account enrolled by The Tech Academy.</p>
-      <button class="primary google" type="button" data-command="sign-in">Continue with Google <span aria-hidden="true">→</span></button>
-      <label id="remember-row" class="remember"><input id="remember" type="checkbox"> Remember on this private PC</label>
-      <p id="device-tip" class="small">For a shared PC, leave this box unchecked.</p>
-    </div>
-  </section>
-  <section id="classroom" class="classroom" hidden aria-label="Classroom">
-    <aside class="rail">
-      <img class="rail-logo" src="/brand.png" alt="The Tech Academy">
-      <section class="rail-section" aria-labelledby="account-title">
-        <h2 class="overline" id="account-title">Account</h2>
-        <p class="account-name" id="identity"></p>
-        <p class="account-line" id="student-id"></p>
-        <p class="account-line" id="account-mode"></p>
-        <button type="button" data-command="sign-out">Sign out / switch account</button>
-      </section>
-      <section class="rail-section projects" aria-labelledby="projects-title">
-        <h2 class="overline" id="projects-title">Codex in Classroom</h2>
-        <progress id="setup-bar" max="5" value="0" aria-label="Coding setup progress"></progress>
-        <p class="small" id="setup-count" aria-live="polite"></p>
-        <button type="button" data-panel="coding">Coding setup…</button>
-        <button type="button" data-command="workspace">Open pilot workspace</button>
-        <button type="button" data-command="stage">Review VPS staging</button>
-      </section>
-      <div class="rail-footer">
-        <p class="version"></p>
-        <div><button type="button" data-command="help">Setup help</button>
-        <button type="button" data-command="changelog">What’s new</button></div>
-      </div>
-    </aside>
-    <div class="workspace">
-      <section id="apps" aria-labelledby="apps-title">
-        <div class="section-bar"><div><h1 id="apps-title">TTA Store</h1><p id="apps-subtitle">Discover school-approved apps for Windows.</p></div>
-          <button type="button" data-command="refresh">Refresh apps</button>
-        </div>
-        <div class="app-layout">
-          <div class="app-browser">
-            <nav aria-label="Classroom app views">
-              <button type="button" data-panel="store">TTA Store</button>
-              <button type="button" data-panel="library">My Library</button>
-            </nav>
-            <label for="search" class="sr-only">Search apps</label>
-            <input id="search" type="search" placeholder="Search the TTA Store" autocomplete="off">
-            <p id="app-count" class="small muted"></p>
-            <ul id="app-list" class="app-list" aria-label="Apps"></ul>
-          </div>
-          <section id="details" class="detail-card" tabindex="-1" aria-label="App details"></section>
-        </div>
-      </section>
-      <section id="coding" aria-labelledby="coding-title" hidden>
-        <button class="back" type="button" data-panel="back">← Back to apps</button>
-        <h1 id="coding-title">Codex in Classroom</h1>
-        <ol id="coding-steps" class="coding-checklist"></ol>
-        <p id="setup-next" class="muted"></p>
-        <button type="button" data-command="install-codex">Install / update Codex CLI</button>
-        <p id="components-progress" class="muted" role="status" aria-live="polite"></p>
-        <p class="muted">Choose the local folder your coding app can use. Files stay there until you explicitly stage them.</p>
-        <div class="detail-card coding-card">
-          <label for="project">Approved workspace</label><select id="project"></select>
-          <button type="button" data-command="folder">Choose local folder…</button>
-          <p id="folder" class="folder muted"></p>
-          <div class="actions">
-            <button type="button" class="primary" data-command="codex">Open Codex with TTA AI</button>
-            <button type="button" data-command="stage">Stage selected folder…</button>
-            <button type="button" data-command="workspace">Open pilot workspace</button>
-          </div>
-          <details id="opencode-fallback" class="coding-fallback">
-            <summary>OpenCode fallback</summary>
-            <label for="model">OpenCode model</label><select id="model"></select>
-            <button type="button" data-command="opencode">OpenCode workspace…</button>
-          </details>
-          <section id="codex-chat" class="detail-card" aria-labelledby="codex-chat-title" hidden>
-            <h2 id="codex-chat-title">Codex with TTA AI</h2>
-            <p id="codex-chat-folder" class="folder muted"></p>
-            <pre id="codex-output" tabindex="0" role="log" aria-live="polite"></pre>
-            <form id="codex-form">
-              <label for="codex-prompt">Ask Codex to edit or test your project</label>
-              <textarea id="codex-prompt" rows="3" maxlength="900" required></textarea>
-              <div class="actions">
-                <button type="submit" class="primary" id="codex-send">Send</button>
-                <button type="button" data-command="close-codex">Close coding session</button>
-              </div>
-            </form>
-          </section>
-        </div>
-      </section>
-      <p id="signed-status" class="shell-status" role="status" aria-live="polite"></p>
-    </div>
-  </section>
+    <h1 id="welcome-title">Learn, ask and build<br>in one place.</h1>
+    <p class="lead">Sign in once. The AI Portal sets up your coding assistant, your project folder and your school apps for you.</p>
+  </div>
+  <div class="card sign-card">
+    <h2>Sign in</h2>
+    <p>Use the Google account enrolled by The Tech Academy.</p>
+    <button class="primary big google" type="button" data-command="sign-in">Continue with Google</button>
+    <label id="remember-row" class="remember"><input id="remember" type="checkbox"> Keep me signed in on this PC</label>
+    <p id="device-tip" class="small muted">Leave this unticked on a shared or school PC.</p>
+    <p id="status" class="status-line" role="status" aria-live="polite"></p>
+    <p class="small muted"><span class="version"></span> · <button type="button" class="link" data-command="changelog">What’s new</button> · <button type="button" class="link" data-command="help">Help</button></p>
+    <p class="sign-appearance"><button type="button" class="link" data-personalise>🎨 Personalise colours and wallpaper</button></p>
+  </div>
 </main>
-<footer id="login-status"><p id="status" role="status" aria-live="polite"></p></footer>
+
+<!-- Signed in -->
+<div id="classroom" hidden>
+  <header class="topbar">
+    <div class="wordmark" aria-label="The Tech Academy AI Portal" role="img">
+      <img src="/brand.png" alt="">
+      <span><span class="wm-top">The Tech Academy</span><span class="wm-main"><span class="wm-ai">AI</span> Portal</span></span>
+    </div>
+    <nav class="tabs" aria-label="Classroom">
+      <button type="button" data-tab="home"><span class="tab-icon" aria-hidden="true">🏠</span>Home</button>
+      <button type="button" data-tab="chat"><span class="tab-icon" aria-hidden="true">💬</span>Chat</button>
+      <button type="button" data-tab="code"><span class="tab-icon" aria-hidden="true">🧑‍💻</span>Code</button>
+      <button type="button" data-tab="apps"><span class="tab-icon" aria-hidden="true">🧩</span>Apps</button>
+    </nav>
+    <div class="account">
+      <button type="button" id="account-button" aria-haspopup="true" aria-expanded="false" aria-controls="account-menu">
+        <span class="avatar" id="avatar" aria-hidden="true">T</span><span class="who-name" id="account-short"></span>
+      </button>
+      <div class="card menu" id="account-menu" hidden>
+        <div class="who"><strong id="identity"></strong><span class="small muted" id="account-mode"></span><br><span class="small muted" id="student-id"></span></div>
+        <button type="button" class="look-button" data-personalise><span class="look-swatch" aria-hidden="true"></span><span>Personalise<small id="look-summary"></small></span></button>
+        <button type="button" data-tab="setup">Setup &amp; repair</button>
+        <button type="button" data-command="help">Help</button>
+        <button type="button" data-command="changelog">What’s new · <span class="version"></span></button>
+        <button type="button" data-command="sign-out">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- One-time setup -->
+  <main id="setup" class="page" hidden aria-labelledby="setup-title">
+    <div class="setup">
+      <p class="overline">One-time setup</p>
+      <h1 id="setup-title">Let’s get this PC ready</h1>
+      <p class="page-sub" id="setup-sub">The AI Portal installs everything for you. This takes a few minutes the first time.</p>
+      <ol class="card setup-card" id="setup-steps" aria-label="Setup steps">
+        <li class="step" id="step-tools">
+          <span class="badge" aria-hidden="true">1</span>
+          <div><h3>Coding assistant</h3><p id="tools-text">Installs the official Codex tools for your account. No administrator needed.</p></div>
+          <div class="step-action"><button type="button" data-command="install-codex" id="tools-action">Install</button></div>
+        </li>
+        <li class="step" id="step-project">
+          <span class="badge" aria-hidden="true">2</span>
+          <div><h3>Your project</h3><p id="project-text">The coding project your school approved for you.</p>
+            <label for="project" class="sr-only">Project</label><select id="project"></select></div>
+          <div class="step-action"></div>
+        </li>
+        <li class="step" id="step-folder">
+          <span class="badge" aria-hidden="true">3</span>
+          <div><h3>Project folder</h3><p id="folder-text"></p></div>
+          <div class="step-action"><button type="button" data-command="folder" class="link">Choose another…</button></div>
+        </li>
+      </ol>
+      <div class="setup-footer">
+        <button type="button" class="primary big" id="setup-go" data-command="setup">Set up everything</button>
+        <p id="setup-progress" class="muted" role="status" aria-live="polite"></p>
+      </div>
+    </div>
+  </main>
+
+  <!-- Home -->
+  <main id="home" class="page" hidden aria-labelledby="home-title">
+    <h1 id="home-title">Welcome back</h1>
+    <p class="page-sub">Pick up where you left off.</p>
+    <div class="card notice" id="setup-notice" hidden>
+      <p><strong>Finish setting up this PC.</strong> <span class="muted" id="notice-text"></span></p>
+      <button type="button" class="primary" data-tab="setup">Continue setup</button>
+    </div>
+    <section class="recent" id="recent" aria-labelledby="recent-title">
+      <div class="recent-grid">
+        <div class="card panel recent-panel">
+          <div class="panel-head"><h2 id="recent-title"><span class="ri-icon" aria-hidden="true">💬</span>Recent chats</h2><button type="button" class="link" data-command="chat-clear" data-then-tab="chat">New chat</button></div>
+          <ul class="recent-list" id="recent-chats"></ul>
+        </div>
+        <div class="card panel recent-panel">
+          <div class="panel-head"><h2><span class="ri-icon" aria-hidden="true">🧑‍💻</span>Recent coding</h2><button type="button" class="link" data-tab="code">Open Code</button></div>
+          <ul class="recent-list" id="recent-code"></ul>
+        </div>
+      </div>
+      <p class="small muted recent-note" id="recent-note"></p>
+    </section>
+    <div class="home-grid">
+      <section class="card hero" aria-labelledby="continue-title">
+        <p class="overline">Coding</p>
+        <h2 id="continue-title">Continue your project</h2>
+        <div class="meta"><span id="home-project"></span><span class="path" id="home-folder"></span></div>
+        <div class="actions"><button type="button" class="primary big" data-tab="code" id="home-code">Open Code</button>
+          <button type="button" data-tab="chat">Ask TTA AI</button>
+          <button type="button" data-command="open-folder">Show files</button></div>
+      </section>
+      <section class="card panel" aria-labelledby="myapps-title">
+        <h2 id="myapps-title">My apps</h2>
+        <div class="quick-apps" id="quick-apps"></div>
+        <p class="small"><button type="button" class="link" data-tab="apps">Browse all school apps →</button></p>
+      </section>
+    </div>
+  </main>
+
+  <!-- Chat -->
+  <main id="chat" class="page" hidden aria-labelledby="chat-title">
+    <div class="card code-head">
+      <div class="where"><strong id="chat-title">Ask TTA AI</strong><span class="small muted">Questions, explanations and hints. TTA AI can’t see your files — use Code for project work.</span></div>
+      <button type="button" data-command="chat-clear">New chat</button>
+    </div>
+    <section class="card chat" aria-label="Ask TTA AI">
+      <div class="transcript" id="chat-log" role="log" aria-live="polite" tabindex="0"></div>
+      <form class="composer" id="chat-form">
+        <label for="chat-prompt" class="sr-only">Ask TTA AI</label>
+        <textarea id="chat-prompt" rows="2" maxlength="900" placeholder="Ask a question…" required></textarea>
+        <button type="submit" class="primary big" id="chat-send" data-command="chat-prompt">Send</button>
+        <p class="hint" id="chat-hint">Press Ctrl+Enter to send.</p>
+      </form>
+    </section>
+  </main>
+
+  <!-- Code -->
+  <main id="code" class="page" hidden aria-labelledby="code-title">
+    <h1 id="code-title" class="sr-only">Code</h1>
+    <div class="card code-head">
+      <div class="where"><strong id="code-project"></strong><span class="path" id="code-folder"></span></div>
+      <button type="button" data-command="open-folder">Show files</button>
+      <button type="button" data-command="folder">Change folder</button>
+      <button type="button" data-command="close-codex" id="code-new">New conversation</button>
+      <div class="pages" id="code-pages" hidden>
+        <span class="pages-label">🌐 Web pages in this folder</span>
+        <div class="page-list" id="page-list"></div>
+      </div>
+    </div>
+    <section class="card chat" aria-label="Coding assistant">
+      <div class="transcript" id="transcript" role="log" aria-live="polite" tabindex="0"></div>
+      <form class="composer" id="codex-form">
+        <label for="codex-prompt" class="sr-only">Ask the coding assistant</label>
+        <textarea id="codex-prompt" rows="2" maxlength="900" placeholder="Ask the assistant to create, change or test something…" required></textarea>
+        <button type="submit" class="primary big" id="codex-send">Send</button>
+        <p class="hint" id="composer-hint">Press Ctrl+Enter to send. Files stay in your project folder.</p>
+      </form>
+    </section>
+    <details class="more">
+      <summary>More options</summary>
+      <div class="card panel">
+        <div class="row"><button type="button" data-command="stage">Send folder to preview…</button>
+          <button type="button" data-command="workspace">Open online workspace</button>
+          <button type="button" data-report-problem>Report a problem</button>
+          <button type="button" data-own-keys id="own-keys-button" hidden>Use my own API key…</button>
+          <button type="button" data-command="open-diagnostics">Open diagnostics log</button>
+          <button type="button" data-command="run-self-test" title="Checks sign-in, Chat and one small Code file, then opens a report. Uses about 3 TTA AI requests.">Run self-test</button></div>
+        <div><label for="model">Other editor (OpenCode)</label>
+          <div class="row"><select id="model"></select><button type="button" data-command="opencode">Open OpenCode</button></div></div>
+      </div>
+    </details>
+  </main>
+
+  <!-- Apps -->
+  <main id="apps" class="page" hidden aria-labelledby="apps-title">
+    <h1 id="apps-title">School apps</h1>
+    <p class="page-sub">Install approved apps with one click and open them from here.</p>
+    <div class="app-tools">
+      <label for="search" class="sr-only">Search apps</label>
+      <input id="search" type="search" placeholder="Search apps" autocomplete="off">
+      <div class="segmented" role="group" aria-label="Show">
+        <button type="button" data-filter="all" aria-pressed="true">All apps</button>
+        <button type="button" data-filter="mine" aria-pressed="false">My apps</button>
+      </div>
+      <button type="button" data-command="refresh">Refresh</button>
+    </div>
+    <div class="app-layout">
+      <div><p class="count" id="app-count"></p><ul class="app-grid" id="app-list" aria-label="Apps"></ul></div>
+      <section id="details" class="card" tabindex="-1" aria-label="App details"></section>
+    </div>
+  </main>
+</div>
+<p id="toast" class="toast" role="status" aria-live="polite" hidden></p>
+<div id="consent" class="modal" hidden>
+  <div class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="consent-title" aria-describedby="consent-text">
+    <div class="modal-icon" aria-hidden="true">🛡️</div>
+    <h2 id="consent-title"></h2>
+    <p id="consent-text"></p>
+    <ul class="consent-points" id="consent-points"></ul>
+    <div class="modal-actions">
+      <button type="button" data-consent="no">Not now</button>
+      <button type="button" class="primary" data-consent="yes" id="consent-yes">I understand, continue</button>
+    </div>
+  </div>
+</div>
+<div id="report" class="modal" hidden>
+  <form class="card modal-card report-card" role="dialog" aria-modal="true" aria-labelledby="report-title" id="report-form">
+    <h2 id="report-title">Report a problem</h2>
+    <label for="report-text">What went wrong? What were you trying to do?</label>
+    <textarea id="report-text" rows="6" maxlength="4000"></textarea>
+    <label class="report-check"><input type="checkbox" id="report-picture"> Include a picture of the portal window (only this app, not the rest of your screen)</label>
+    <label class="report-check" id="report-send-row" hidden><input type="checkbox" id="report-send"> Also send this report to the TTA team so they can fix the problem</label>
+    <p class="report-note" id="report-note">The report is saved on this PC only. Nothing is sent anywhere. Its folder opens afterwards so you can check it, delete the picture, or pass it to your TTA teacher or administrator.</p>
+    <div class="modal-actions"><button type="button" data-close-report>Cancel</button><button type="submit" class="primary">Save report</button></div>
+  </form>
+</div>
+<div id="own-keys" class="modal" hidden>
+  <div class="card modal-card report-card" role="dialog" aria-modal="true" aria-labelledby="own-keys-title">
+    <h2 id="own-keys-title">Use my own API key</h2>
+    <p class="report-note">Code can use your own OpenAI or Claude (Anthropic) API key instead of the TTA AI allowance. Charges go to your own account with that provider, so set a monthly spending limit on their website. This uses API credit, not a ChatGPT Plus or Claude subscription.</p>
+    <fieldset class="own-choice"><legend>Code uses</legend>
+      <label class="report-check"><input type="radio" name="own-use" value="tta"> The TTA AI allowance</label>
+      <label class="report-check"><input type="radio" name="own-use" value="openai"> My OpenAI key <span class="own-status" id="own-openai-status"></span></label>
+      <label class="report-check"><input type="radio" name="own-use" value="anthropic"> My Claude (Anthropic) key <span class="own-status" id="own-anthropic-status"></span></label>
+    </fieldset>
+    <form id="own-key-form" class="own-key-form">
+      <label for="own-key-provider">Add or replace a key</label>
+      <div class="row"><select id="own-key-provider"><option value="openai">OpenAI (platform.openai.com)</option><option value="anthropic">Claude (console.anthropic.com)</option></select></div>
+      <input type="password" id="own-key-value" autocomplete="off" spellcheck="false" maxlength="400" placeholder="Paste the key, starting sk-…" required>
+      <div class="row"><button type="submit" class="primary">Check and save key</button><button type="button" id="own-key-remove">Remove this key</button></div>
+    </form>
+    <p class="report-note">The portal checks the key with the provider, then keeps it on this PC only, encrypted by Windows for your Windows account. It is sent only to that provider, never to TTA, and is never shown again or written to logs.</p>
+    <div class="modal-actions"><button type="button" data-close-own-keys class="primary">Done</button></div>
+  </div>
+</div>
+<div id="personalise" class="modal" hidden>
+  <div class="card modal-card look-card" role="dialog" aria-modal="true" aria-labelledby="look-title">
+    <div class="look-head"><h2 id="look-title">Personalise</h2><button type="button" class="icon-button" data-close-look aria-label="Close">✕</button></div>
+    <div class="look-row">
+      <div>
+        <p class="overline">Style</p>
+        <div class="style-cards" role="group" aria-label="Style">
+          <button type="button" class="style-card" data-style-choice="adult"><span class="style-preview classic" aria-hidden="true"><i></i><i></i><i></i></span><strong>Classic</strong><small>Calm and focused</small></button>
+          <button type="button" class="style-card" data-style-choice="kids"><span class="style-preview playful" aria-hidden="true"><i></i><i></i><i></i></span><strong>Playful</strong><small>Bright, round and fun</small></button>
+        </div>
+      </div>
+      <div>
+        <p class="overline">Light or dark</p>
+        <div class="segmented" role="group" aria-label="Light or dark">
+          <button type="button" data-mode-choice="auto" title="Match Windows">Auto</button>
+          <button type="button" data-mode-choice="light">Light</button>
+          <button type="button" data-mode-choice="dark">Dark</button>
+        </div>
+      </div>
+    </div>
+    <p class="overline">Wallpaper <span class="look-hint" id="look-hint"></span></p>
+    <div class="wallpapers" id="wallpapers" role="group" aria-label="Wallpaper"></div>
+    <div class="modal-actions"><button type="button" class="primary" data-close-look>Done</button></div>
+  </div>
+</div>
 </body>
 </html>

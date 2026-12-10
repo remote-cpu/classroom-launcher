@@ -38,7 +38,8 @@ fn hash(value: impl AsRef<[u8]>) -> String {
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
+mod anthropic_bridge;
 mod workspace;
 
 #[cfg(any(target_os = "macos", windows))]
-pub use workspace::{device_access, run_turn};
+pub use workspace::{chat_turn, device_access, recent_sessions, report_inbox_live, run_turn, send_report, CodeSession};

@@ -130,6 +130,19 @@ pub fn remembered_folder(device: &NativeDevice, id: &str) -> Result<Option<PathB
     Ok(None)
 }
 
+/// Remember the project folder on a private PC so the next launch resumes it.
+pub fn remember_folder(device: &NativeDevice, id: &str, folder: &Path) -> Result<(), String> {
+    if !device.remembered() { return Ok(()); }
+    let root = storage_root()?;
+    atomic(&folder_path(&root, device, id),
+           &serde_json::to_string(folder).map_err(|_| "The selected project path is invalid.")?)
+}
+
+/// A private file-name key for this account's saved data of one kind.
+pub(crate) fn account_key(device: &NativeDevice, purpose: &str) -> String {
+    python_identity(&[device.role().name(), device.seat(), purpose], None)
+}
+
 fn folder_path(root: &Path, device: &NativeDevice, id: &str) -> PathBuf {
     let key = python_identity(&[device.role().name(), device.seat(), id, "staging"], None);
     root.join(format!("folder-{key}.json"))
