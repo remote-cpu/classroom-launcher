@@ -212,3 +212,18 @@ fn successful_update_selects_new_version_and_failure_preserves_previous_activati
         "a running process may still use the previous version"
     );
 }
+
+#[test]
+fn rate_limited_install_requires_the_exact_official_current_release() {
+    for target in ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"] {
+        let location = Some("https://github.com/openai/codex/releases/tag/rust-v0.175.0");
+        let release = pinned_stable(location, target).unwrap();
+        let (url, hash, size) = release_asset(&release, target).unwrap();
+        assert!(url.ends_with(&format!("codex-package-{target}.tar.gz")));
+        assert_eq!(hash.len(), 64);
+        assert!(size > 0);
+        assert!(pinned_stable(Some("https://github.com/openai/codex/releases/tag/rust-v0.176.0"), target).is_err());
+        assert!(pinned_stable(Some("https://example.org/rust-v0.175.0"), target).is_err());
+        assert!(pinned_stable(None, target).is_err());
+    }
+}

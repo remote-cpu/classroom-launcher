@@ -1285,7 +1285,7 @@ fn open_codex() {
             let Some(folder) = choose_location("Use this local workspace folder", true, saved.as_deref()) else { return; };
             let disclosure = match device.role() {
                 identity::Role::Staff => "Allow the scoped TTA gateway to send your prompts and relevant tool output to hosted Claude for this session? Files stay in your local folder until you explicitly stage them.",
-                identity::Role::Student => "The private TTA VPS model receives prompts and relevant tool output. Files stay in your local folder until you explicitly stage them.",
+                identity::Role::Student => "Student Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
             };
             if !confirm("Open Codex with TTA AI", disclosure, "Open coding window") { return; }
             let selection = SelectedProject {

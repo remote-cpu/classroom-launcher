@@ -248,13 +248,42 @@ fn agent() -> Result<ureq::Agent, String> {
         .build())
 }
 
-fn release_metadata(agent: &ureq::Agent) -> Result<Release, String> {
-    let response = agent
-        .get(RELEASE_API)
+// A busy school network can exhaust GitHub's anonymous API quota. Only use the
+// reviewed package if the official stable-release page still points at that version.
+fn pinned_stable(location: Option<&str>, target: &str) -> Result<Release, String> {
+    let tag = "rust-v0.175.0";
+    if location != Some("https://github.com/openai/codex/releases/tag/rust-v0.175.0") {
+        return Err("GitHub's release API is rate-limited. Try again after its limit resets.".into());
+    }
+    let (sha, size) = match target {
+        "aarch64-apple-darwin" => ("b945d88aa513c6eaa7bb8cacf8e81622e87653e72b205babacd8962362000915", 167643989),
+        "x86_64-apple-darwin" => ("a90885a085ac952293f87ce98e521948bf9cdb2482e003a76bc64a862e67932c", 181420139),
+        "aarch64-pc-windows-msvc" => ("0c67784fd30b62f56fa707cd734f8af5cfee473a4b4276a0a74ea292b979e477", 182886016),
+        "x86_64-pc-windows-msvc" => ("d573b2f9ccf380d05a1628b2e17c991230e7efa7064c6899c98653c019a51886", 198048919),
+        _ => return Err("No reviewed Codex package for this platform.".into()),
+    };
+    let name = format!("codex-package-{target}.tar.gz");
+    Ok(Release { tag_name: tag.into(), prerelease: false, draft: false, assets: vec![Asset {
+        browser_download_url: format!("{RELEASE_WEB}/{tag}/{name}"), name,
+        digest: Some(format!("sha256:{sha}")), size, state: "uploaded".into(),
+    }] })
+}
+
+fn release_metadata(agent: &ureq::Agent, target: &str) -> Result<Release, String> {
+    let response = match agent.get(RELEASE_API)
         .set("User-Agent", "TTA-Classroom")
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|_| "Could not check OpenAI's official Codex releases. Try again when online.")?;
+        .set("Accept", "application/vnd.github+json").call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, response)) if matches!(code, 403 | 429)
+            && response.header("x-ratelimit-remaining") == Some("0") => {
+            let stable = agent.head("https://github.com/openai/codex/releases/latest")
+                .set("User-Agent", "TTA-Classroom").call()
+                .map_err(|_| "Could not verify OpenAI's latest stable release.")?;
+            if stable.status() != 302 { return Err("Could not verify OpenAI's latest stable release.".into()); }
+            return pinned_stable(stable.header("Location"), target);
+        }
+        Err(_) => return Err("Could not check OpenAI's official Codex releases. Try again when online.".into()),
+    };
     if response.status() != 200 {
         return Err("OpenAI's official Codex release metadata is unavailable.".into());
     }
@@ -537,7 +566,7 @@ pub(crate) fn install_codex_cli(mut progress: impl FnMut(Progress)) -> Result<Pa
     let _lock = crate::identity::exclusive_file(&root.join("install.lock"))
         .map_err(|_| "Could not lock the private Codex installer. If another install is running, wait for it to finish.")?;
     let agent = agent()?;
-    let release = release_metadata(&agent)?;
+    let release = release_metadata(&agent, target)?;
     let (url, digest, size) = release_asset(&release, target)?;
     let available = &release.tag_name["rust-v".len()..];
     if let Some((existing, installed)) = active_install(&root, true) {

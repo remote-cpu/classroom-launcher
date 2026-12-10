@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     StaffClaude,
-    StudentLocal,
+    StudentAuto,
 }
 
 impl Route {
     fn account(device: &NativeDevice) -> Option<Self> {
         match device.role() {
             Role::Staff if google_staff_seat(device.seat()) => Some(Self::StaffClaude),
-            Role::Student => Some(Self::StudentLocal),
+            Role::Student => Some(Self::StudentAuto),
             Role::Staff => None,
         }
     }
@@ -21,24 +21,24 @@ impl Route {
     fn model(self) -> &'static str {
         match self {
             Self::StaffClaude => "claude-haiku-4-5-20251001",
-            Self::StudentLocal => "tta-student-local",
+            Self::StudentAuto => "tta-auto",
         }
     }
 
     fn provider(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::StaffClaude => ("tta_classroom_claude", "TTA Classroom Claude", "anthropic"),
-            Self::StudentLocal => ("tta_classroom_student", "TTA Student Local", "tta"),
+            Self::StudentAuto => ("tta_classroom_student", "TTA Auto", "tta"),
         }
     }
 
     fn endpoint(self, project: &str) -> Result<String, String> {
         match self {
             Self::StaffClaude => Ok("/ct183/claude-codex/v1".into()),
-            Self::StudentLocal if crate::coding::valid_project(project) => {
+            Self::StudentAuto if crate::coding::valid_project(project) => {
                 Ok(format!("/ct183/student/codex/{project}/v1"))
             }
-            Self::StudentLocal => Err("The student project ID is invalid.".into()),
+            Self::StudentAuto => Err("The student project ID is invalid.".into()),
         }
     }
 
@@ -54,7 +54,7 @@ impl Route {
     fn unavailable(self) -> &'static str {
         match self {
             Self::StaffClaude => "Classroom has no funded Claude model available for this signed-in project.",
-            Self::StudentLocal => "The VPS local student model is unavailable for this signed-in project. OpenCode remains available.",
+            Self::StudentAuto => "TTA Auto is unavailable for this signed-in project. OpenCode remains available.",
         }
     }
 }
@@ -81,7 +81,7 @@ fn private_profile_id(route: Route, seat: &str, project: &str, folder: &Path) ->
     // Preserve the released staff home so existing staff chats remain available.
     let namespace = match route {
         Route::StaffClaude => "tta-stock-codex-win-v1",
-        Route::StudentLocal => "tta-stock-codex-win-student-v1",
+        Route::StudentAuto => "tta-stock-codex-win-student-v1",
     };
     hash(format!(
         "{namespace}\0{seat}\0{project}\0{}",
@@ -308,12 +308,12 @@ mod platform {
                 (Route::StaffClaude, Authority::Staff(_), Role::Staff) => {
                     return Err("Classroom approval expired. Relaunch from Classroom.".into())
                 }
-                (Route::StudentLocal, Authority::Student, Role::Student) => self
+                (Route::StudentAuto, Authority::Student, Role::Student) => self
                     .device
                     .stock_codex_student_token()
                     .map_err(|error| error.message)?,
                 #[cfg(test)]
-                (Route::StudentLocal, Authority::FixtureStudent, Role::Student) => {
+                (Route::StudentAuto, Authority::FixtureStudent, Role::Student) => {
                     "fixture-student".into()
                 }
                 _ => return Err("Classroom approval does not match this gateway.".into()),
@@ -322,8 +322,8 @@ mod platform {
                 .agent
                 .request(method, &format!("{}/{path}", self.endpoint))
                 .set("Authorization", &format!("Bearer {token}"));
-            Ok(if self.route == Route::StudentLocal {
-                request.set(
+            Ok(if self.route == Route::StudentAuto {
+                request.set("X-TTA-Codex-Policy", "auto").set(
                     "X-TTA-Codex-Platform",
                     if cfg!(target_os = "macos") {
                         "macos"
@@ -574,7 +574,7 @@ mod platform {
             agent: upstream()?,
             authority: match route {
                 Route::StaffClaude => Authority::Staff(exchange(device, project_id)?),
-                Route::StudentLocal => Authority::Student,
+                Route::StudentAuto => Authority::Student,
             },
             device,
             private: format!("/{}", random()?),
@@ -845,7 +845,7 @@ mod platform {
             .map(Ok)
             .unwrap_or_else(crate::components::codex_cli)
             .unwrap();
-        for route in [Route::StaffClaude, Route::StudentLocal] {
+        for route in [Route::StaffClaude, Route::StudentAuto] {
             let root = tempfile::tempdir().unwrap();
             let folder = fs::canonicalize(root.path()).unwrap().join("project");
             let profile = root.path().join("profile");
@@ -891,6 +891,8 @@ mod platform {
                     let mut calls = 0;
                     let mut revokes = 0;
                     while let Some(mut request) = upstream.recv_timeout(Duration::from_secs(12)).unwrap() {
+                        let policy = request.headers().iter().find(|h| h.field.equiv("X-TTA-Codex-Policy")).map(|h| h.value.as_str());
+                        assert_eq!(policy, if route == Route::StudentAuto { Some("auto") } else { None });
                         if request.method().as_str() == "GET" {
                             let models = json!({"data":[{"id":route.model(),"owned_by":route.provider().2}]});
                             request.respond(Response::from_string(models.to_string()).with_header(header("Content-Type","application/json"))).unwrap();
@@ -950,7 +952,7 @@ mod platform {
                             body.push_str(&format!("event: {kind}\ndata: {payload}\n\n"));
                         }
                         request.respond(Response::from_string(body).with_header(header("Content-Type","text/event-stream"))).unwrap();
-                        if calls == 4 && route == Route::StudentLocal { break; }
+                        if calls == 4 && route == Route::StudentAuto { break; }
                     }
                     assert_eq!(calls, 4);
                 });
@@ -1176,7 +1178,7 @@ mod tests {
         let private_student =
             crate::identity::fixture_seat(Role::Student, "ct183-student-05", true);
         assert_eq!(account_access(Some(&private_student)), Access::Ready);
-        assert_eq!(Route::account(&private_student), Some(Route::StudentLocal));
+        assert_eq!(Route::account(&private_student), Some(Route::StudentAuto));
         assert_eq!(Route::account(&private_staff), Some(Route::StaffClaude));
         assert_eq!(account_access(None), Access::SignedOut);
         assert!(!google_staff_seat("staff-demo"));
@@ -1214,9 +1216,9 @@ mod tests {
     }
 
     #[test]
-    fn student_uses_only_a_project_bound_local_model_and_separate_profile() {
+    fn student_uses_project_bound_auto_and_a_separate_profile() {
         use serde_json::json;
-        let student = Route::StudentLocal;
+        let student = Route::StudentAuto;
         let staff = Route::StaffClaude;
         assert_eq!(
             student.endpoint("student-workspace-05").unwrap(),
@@ -1231,13 +1233,13 @@ mod tests {
         assert_eq!(models[0]["slug"], student.model());
         assert_eq!(models[0]["apply_patch_tool_type"], "freeform");
         assert_eq!(models[0]["shell_type"], "unified_exec");
-        let model = json!({"id":"tta-student-local", "owned_by":"tta"});
+        let model = json!({"id":"tta-auto", "owned_by":"tta"});
         let hosted = json!({"id":"claude-haiku-4-5-20251001", "owned_by":"anthropic"});
         assert!(student.available(&json!({"data":[model]})));
         assert!(!student.available(&json!({"data":[model, hosted]})));
         assert!(!student.available(&json!({"data":[hosted]})));
         assert!(!student
-            .available(&json!({"data":[{"id":"tta-student-local","owned_by":"anthropic"}]})));
+            .available(&json!({"data":[{"id":"tta-auto","owned_by":"anthropic"}]})));
         assert!(!staff.available(&json!({"data":[model]})));
         assert!(staff.available(&json!({"data":[hosted]})));
 
@@ -1248,7 +1250,7 @@ mod tests {
         );
         let args = config_args("http://127.0.0.1:8080/private", student);
         for expected in [
-            r#"model="tta-student-local""#,
+            r#"model="tta-auto""#,
             r#"model_provider="tta_classroom_student""#,
             r#"approval_policy="never""#,
             r#"default_permissions="classroom""#,

@@ -1168,7 +1168,7 @@ Publisher
         }
         let disclosure = match device.role() {
             Role::Staff => "Allow the scoped TTA gateway to send your prompts and relevant tool output to hosted Claude for this session? Project files are staged only when you explicitly choose to stage them.",
-            Role::Student => "The private TTA VPS model receives your prompts and relevant tool output. Project files are staged only when you explicitly choose to stage them.",
+            Role::Student => "Student Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
         };
         if ask(hwnd, "Open Codex with TTA AI", disclosure, 0x124) != 6 { return; }
         self.folder = Some((project.id.clone(), folder.clone()));
