@@ -868,6 +868,7 @@ impl Bridge<'_> {
             prompt, &messages[at..], prior_turn]).to_string()));
         let submission = format!("project-build-{digest}");
         let cached = self.seen.lock().ok().and_then(|seen| seen.get(&submission).cloned());
+        let fresh = cached.is_none();
         let packet = if let Some(packet) = cached { packet } else {
             if self.seen.lock().map_or(true, |seen| seen.len() >= 256) {
                 return stop("This private bridge reached its request checkpoint. Reopen the project first.");
@@ -903,6 +904,13 @@ impl Bridge<'_> {
                 || route.providers.contains(&actual) && cost.is_some_and(|amount| amount.is_finite() && amount >= 0.0)
         } else { local };
         if !route_ok { return stop("The service returned a route outside this approved session."); }
+        if fresh {
+            // Names only (both already checked against the approved list), never prompt or reply text.
+            crate::diagnostics::log(&format!("OpenCode step: asked {}, answered by {}/{}, finish {}, cost up to ${}",
+                self.route.map_or("private local", |route| route.alias.as_str()), actual.0, actual.1,
+                packet["finish_reason"].as_str().filter(|reason| reason.len() <= 24 && reason.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')).unwrap_or("unknown"),
+                cost.map_or("unknown".into(), |amount| format!("{amount:.4}"))));
+        }
         if packet["finish_reason"] == "length" && !prompt.contains(SMALLEST) && attempt < 3 {
             attempt += 1;
             crate::diagnostics::log("OpenCode step was cut off at the output limit; asking for a smaller step");
