@@ -639,7 +639,8 @@ impl Bridge<'_> {
             "list" => Ok(json!({"version":revision,"files":files.keys().collect::<Vec<_>>(),"source":"local checkout"})),
             "read" => {
                 let name = path.ok_or("Choose a file in this project.")?;
-                let content = files.get(name).ok_or("The file was not found in this project.")?;
+                let content = files.get(name).ok_or_else(|| format!(
+                    "{name} does not exist yet. Create it with write (current version {revision})."))?;
                 let offset = parameters["start"].as_u64().unwrap_or(0).min(131_072) as usize;
                 Ok(json!({"version":revision,"path":name,"text":content.chars().skip(offset).take(720).collect::<String>()}))
             }
@@ -657,9 +658,13 @@ impl Bridge<'_> {
                 Ok(json!({"version":revision,"matches":lines}))
             }
             "write" | "replace" => {
-                if parameters["version"].as_u64() != Some(revision) { return Err("The local revision changed. List files before editing.".into()); }
                 let name = path.ok_or("Choose a supported file in this project.")?;
                 let before = files.get(name).cloned();
+                // A new file needs no version: nothing it could overwrite has changed.
+                let version = parameters["version"].as_u64();
+                if (before.is_some() || version.is_some()) && version != Some(revision) {
+                    return Err(format!("The project changed since that version. The current version is {revision}: use it and try again."));
+                }
                 let value = if action == "replace" {
                     let content = before.as_deref().ok_or("Read the scoped file first.")?;
                     let search = parameters["before"].as_str().filter(|value| !value.is_empty()).ok_or("Choose one exact snippet.")?;
@@ -977,7 +982,7 @@ fn describe(action: &str) -> Value {
         "list" => ("List local project files and revision.", json!({}), json!([])),
         "read" => ("Read up to 720 characters of a project file.", json!({"path":{"type":"string"},"start":{"type":"integer"}}), json!(["path"])),
         "search" => ("Find literal text in scoped project files.", json!({"query":{"type":"string"}}), json!(["query"])),
-        "write" => ("Create or edit a local source file using the latest revision. Set append to true to add content to the end of the file instead of replacing it.", json!({"path":{"type":"string"},"version":{"type":"integer"},"content":{"type":"string"},"append":{"type":"boolean"}}), json!(["path","version","content"])),
+        "write" => ("Create or edit a local source file. version is needed only for an existing file (from list or read). Set append to true to add content to the end of the file instead of replacing it.", json!({"path":{"type":"string"},"version":{"type":"integer"},"content":{"type":"string"},"append":{"type":"boolean"}}), json!(["path","content"])),
         "replace" => ("Replace a single exact snippet of local source.", json!({"path":{"type":"string"},"version":{"type":"integer"},"before":{"type":"string"},"after":{"type":"string"}}), json!(["path","version","before","after"])),
         "diff" => ("List changed files against the staging baseline.", json!({}), json!([])),
         "build" => ("Load a static index.html in the isolated local browser, or inspect a Next.js scaffold. For production compilation, use the trusted project’s reviewed package build script.", json!({"language":{"type":"string"}}), json!(["language"])),
