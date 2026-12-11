@@ -631,3 +631,17 @@ details.more select { max-width: 320px; }
 
 /* 0.1.27: notices sit at the top right, under the header, so they never cover buttons */
 .toast { left: auto; right: 18px; bottom: auto; top: 76px; transform: none; max-width: min(460px, calc(100vw - 36px)); }
+
+/* Code: the conversation gets most of the window, even with display scaling (0.1.41). */
+.code-head { padding: 10px 16px; margin-bottom: 10px; gap: 8px 10px; }
+.code-head .where { min-width: 160px; }
+#code .pages { padding-top: 8px; }
+#code .page-list { max-height: 64px; }
+#code .chat { min-height: max(340px, calc(100vh - 230px)); }
+#code .composer { padding: 10px 12px; gap: 8px; }
+.composer-meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.composer-meta .hint, .composer-meta .hint.allowance { margin: 0; }
+.composer-meta .code-model { margin-left: auto; }
+.composer-meta .model-pick select { padding: 4px 8px; }
+#code .change-list { max-height: 150px; }
+.composer-meta .model-pick { white-space: nowrap; }

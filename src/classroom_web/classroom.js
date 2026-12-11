@@ -705,9 +705,10 @@
     }
     if (codex?.running) {
       const busy = items.length && items[items.length - 1].kind !== "me";
-      log.append(element("span", codex.preparing || !busy
+      // The long "preparing" note is only for a conversation's first request, while its workspace is made.
+      log.append(element("span", codex.preparing
         ? "Preparing your secure workspace… the first request on a new project can take about a minute."
-        : "Working…", "activity wait"));
+        : busy ? "Working…" : "Starting…", "activity wait"));
     }
     log.scrollTop = log.scrollHeight;
     const ready = readiness();
