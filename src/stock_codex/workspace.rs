@@ -76,15 +76,39 @@ fn account_access(device: Option<&NativeDevice>) -> Access {
     if Route::account(device).is_none() {
         return Access::NoGrant;
     }
-    if !device.remembered() {
-        return Access::SharedDevice;
-    }
+    // Shared-PC sessions work too: their Code history is kept apart and deleted at sign-out.
     Access::Ready
 }
 
 fn google_staff_seat(seat: &str) -> bool {
     seat.strip_prefix("ct183-google-staff-")
         .is_some_and(|suffix| suffix.len() == 2 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Set by the Stop button; the running Code request ends at its next check.
+static STOP_CODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the running Code request to stop. Edits already made stay in the folder.
+pub fn stop_code() {
+    STOP_CODE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Where Code keeps its conversations: one folder for remembered (private PC) accounts,
+/// another for shared-PC sessions, which is deleted when that session signs out.
+fn profiles_root(root: &Path, remembered: bool) -> PathBuf {
+    let base = if cfg!(windows) { "stock-codex-windows" } else { "stock-codex-mac" };
+    root.join(if remembered { base.to_owned() } else { format!("{base}-shared") })
+}
+
+/// Deletes the Code history of shared-PC sessions (at sign-out, and at start-up after a crash).
+pub fn forget_shared_sessions() {
+    if let Ok(root) = crate::identity::storage_root() {
+        let folder = profiles_root(&root, false);
+        if folder.exists() {
+            let removed = std::fs::remove_dir_all(&folder).is_ok();
+            crate::diagnostics::log(&format!("Shared-PC Code history {}", if removed { "deleted" } else { "could not be deleted" }));
+        }
+    }
 }
 
 fn private_profile_id(route: Route, seat: &str, project: &str, folder: &Path) -> String {
@@ -274,10 +298,9 @@ fn model_catalog(route: Route) -> serde_json::Value {
 fn model_catalog_for(route: Route, own: Option<&crate::own_keys::OwnKey>) -> serde_json::Value {
     // The stock CLI may skip its models GET for custom providers. Pin the same
     // single model after checking server entitlement; this also enables apply_patch.
-    let general = "Work within the selected local project. IMPORTANT: the classroom gateway stops \
-any single reply longer than about 800 tokens, including the text inside a tool call. \
-Never write a whole file in one tool call. Create each file with at most 25 lines, \
-then add the rest with further small edits of at most 25 lines each, one tool call per reply. \
+    let general = "Work within the selected local project. The classroom gateway stops any single \
+reply longer than about 8,000 tokens, including the text inside a tool call, so write a file of up \
+to about 250 lines in one tool call and split longer files into parts. \
 Keep explanations to one or two sentences.";
     let windows = "The shell is Windows PowerShell, not bash: never use cat, heredocs (<<), touch or mkdir -p. \
 Create a file with: @'\n<lines>\n'@ | Set-Content -Encoding utf8 <file> and add more lines with \
@@ -354,14 +377,12 @@ pub struct CodeSession {
 /// 1,000 tokens, and the model follows a rule in the user's own message far more
 /// reliably than one in its standing instructions.
 #[cfg(windows)]
-pub(super) const LIMIT_NOTE: &str = "\n\n[Classroom limit: the gateway stops any reply longer than about 800 tokens. \
-Never write a whole file in one step. Create each file with at most 25 lines, then add the rest \
-in further steps of at most 25 lines each. The shell is PowerShell: write files with Set-Content and \
-Add-Content, never cat or <<.]";
+pub(super) const LIMIT_NOTE: &str = "\n\n[Classroom limit: the gateway stops any reply longer than about 8,000 tokens. \
+Write a file of up to about 250 lines in one step; split longer files into parts. The shell is PowerShell: \
+write files with Set-Content and Add-Content, never cat or <<.]";
 #[cfg(not(windows))]
-pub(super) const LIMIT_NOTE: &str = "\n\n[Classroom limit: the gateway stops any reply longer than about 800 tokens. \
-Never write a whole file in one step. Create each file with at most 25 lines, then add the rest \
-in further steps of at most 25 lines each.]";
+pub(super) const LIMIT_NOTE: &str = "\n\n[Classroom limit: the gateway stops any reply longer than about 8,000 tokens. \
+Write a file of up to about 250 lines in one step; split longer files into parts.]";
 
 pub(super) fn with_limit_note(prompt: &str) -> String {
     format!("{prompt}{LIMIT_NOTE}")
@@ -452,6 +473,8 @@ mod platform {
     struct Grant {
         token: String,
         ends: Instant,
+        /// The project the pass was issued for, so it can be renewed mid-turn.
+        project: String,
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -488,11 +511,14 @@ mod platform {
         Ok(Grant {
             token: token.into(),
             ends: Instant::now() + Duration::from_secs(lifetime),
+            project: project.into(),
         })
     }
 
     enum Authority {
-        Staff(Grant),
+        /// A short-lived Code pass, renewed before it runs out and once if the
+        /// TTA server rejects it (for example after the sign-in was renewed elsewhere).
+        Staff(std::sync::Mutex<Grant>),
         /// Staff member's own OpenAI or Anthropic key; nothing goes to TTA.
         Own(crate::own_keys::OwnKey),
         Student,
@@ -556,6 +582,30 @@ mod platform {
             )
         }
 
+        /// A fresh Code pass for the same project; the old one is revoked.
+        fn renew(&self, grant: &mut Grant) -> Result<(), String> {
+            if grant.project.is_empty() {
+                return Err("Classroom approval expired. Relaunch from Classroom.".into());
+            }
+            let fresh = exchange(self.device, &grant.project)?;
+            let old = std::mem::replace(grant, fresh);
+            let revoke = self.agent.post(&format!("{}/session/revoke", self.endpoint))
+                .set("Authorization", &format!("Bearer {}", old.token));
+            let _ = send(revoke, Some(b"{}"));
+            crate::diagnostics::log("Code pass renewed");
+            Ok(())
+        }
+
+        /// After a 401: renew the Code pass once. False when there is nothing to renew.
+        fn renew_after_refusal(&self) -> bool {
+            let Authority::Staff(grant) = &self.authority else { return false };
+            let Ok(mut grant) = grant.lock() else { return false };
+            match self.renew(&mut grant) {
+                Ok(()) => true,
+                Err(error) => { crate::diagnostics::log(&format!("Code pass renewal failed: {error}")); false }
+            }
+        }
+
         fn request(&self, method: &str, path: &str) -> Result<ureq::Request, String> {
             if let Some(own) = self.own() {
                 return Ok(match own.provider {
@@ -570,13 +620,12 @@ mod platform {
                 });
             }
             let token = match (self.route, &self.authority, self.device.role()) {
-                (Route::StaffClaude, Authority::Staff(grant), Role::Staff)
-                    if Instant::now() < grant.ends =>
-                {
+                (Route::StaffClaude, Authority::Staff(grant), Role::Staff) => {
+                    let mut grant = grant.lock().map_err(|_| "Classroom approval is unavailable.".to_owned())?;
+                    if Instant::now() + Duration::from_secs(30) >= grant.ends {
+                        self.renew(&mut grant)?;
+                    }
                     grant.token.clone()
-                }
-                (Route::StaffClaude, Authority::Staff(_), Role::Staff) => {
-                    return Err("Classroom approval expired. Relaunch from Classroom.".into())
                 }
                 (Route::StudentAuto, Authority::Student, Role::Student) => self
                     .device
@@ -788,7 +837,21 @@ mod platform {
                     return self.claude_response(id, started, upstream, body);
                 }
             }
-            let Ok(response) = send(upstream, body) else {
+            let key = upstream.header("Idempotency-Key").map(str::to_owned);
+            let first = send(upstream, body);
+            let response = match first {
+                Ok(response) if response.status() == 401 && self.own().is_none() && self.renew_after_refusal() => {
+                    crate::diagnostics::log(&format!("#{id} <- 401; sending once more with a renewed Code pass"));
+                    let mut again = match self.request(&verb, &path) {
+                        Ok(request) => request,
+                        Err(message) => return error(401, &message),
+                    };
+                    if let Some(key) = key { again = again.set("Idempotency-Key", &format!("{key}-r")); }
+                    send(again, body)
+                }
+                other => other,
+            };
+            let Ok(response) = response else {
                 crate::diagnostics::log(&format!("#{id} <- no reply after {:.1}s", started.elapsed().as_secs_f32()));
                 return error(
                     502,
@@ -857,6 +920,7 @@ mod platform {
     impl Drop for Gateway<'_> {
         fn drop(&mut self) {
             if let Authority::Staff(grant) = &self.authority {
+                let Ok(grant) = grant.lock() else { return };
                 let revoke = self
                     .agent
                     .post(&format!("{}/session/revoke", self.endpoint))
@@ -887,6 +951,7 @@ mod platform {
         allow_hosted: bool,
         event: impl FnMut(crate::stock_codex::CodingEvent),
     ) -> Result<String, String> {
+        STOP_CODE.store(false, std::sync::atomic::Ordering::Release);
         let result = start_turn(device, project_id, selected, prompt, resume, allow_hosted, event);
         if let Err(error) = &result {
             crate::diagnostics::log(&format!("Code turn ended with an error shown to the user: {error}"));
@@ -941,11 +1006,7 @@ mod platform {
         let folder = project_folder(selected, &root)?;
         let checkout = crate::checkout::Checkout::open(&folder, device, project_id)?;
         let _project_lock = checkout.lock()?;
-        let profiles = root.join(if cfg!(windows) {
-            "stock-codex-windows"
-        } else {
-            "stock-codex-mac"
-        });
+        let profiles = profiles_root(&root, device.remembered());
         private_dir(&profiles)?;
         let profile = profiles.join(private_profile_id(
             route,
@@ -971,7 +1032,7 @@ mod platform {
             },
             authority: match (route, own) {
                 (Route::StaffClaude, Some(own)) => Authority::Own(own),
-                (Route::StaffClaude, None) => Authority::Staff(exchange(device, project_id)?),
+                (Route::StaffClaude, None) => Authority::Staff(std::sync::Mutex::new(exchange(device, project_id)?)),
                 (Route::StudentAuto, _) => Authority::Student,
             },
             device,
@@ -1038,6 +1099,7 @@ mod platform {
         history: &[(bool, String)],
         prompt: &str,
         allow_hosted: bool,
+        context: &str,
         mut delta: impl FnMut(&str),
     ) -> Result<(), String> {
         let scope = account_access(Some(device));
@@ -1048,8 +1110,8 @@ mod platform {
         if (route == Route::StaffClaude) != allow_hosted {
             return Err("Choose the consent option that matches this project's approved model.".into());
         }
-        if prompt.trim().is_empty() || prompt.len() > 8192 || prompt.contains('\0') {
-            return Err("Enter a question under 8 KiB.".into());
+        if prompt.trim().is_empty() || prompt.len() > 40_000 || prompt.contains('\0') {
+            return Err("Enter a shorter question, or attach fewer files.".into());
         }
         let grant = crate::coding::projects(device)?
             .into_iter()
@@ -1061,7 +1123,7 @@ mod platform {
         let gateway = Gateway {
             agent: upstream()?,
             authority: match route {
-                Route::StaffClaude => Authority::Staff(exchange(device, project_id)?),
+                Route::StaffClaude => Authority::Staff(std::sync::Mutex::new(exchange(device, project_id)?)),
                 Route::StudentAuto => Authority::Student,
             },
             device,
@@ -1076,7 +1138,7 @@ mod platform {
         // The gateway treats a word-for-word repeat as a request it already admitted (409),
         // even with a new Idempotency-Key, so the request identifier is also part of the body.
         let submission = chat_submission()?;
-        let body = chat_body(route, history, prompt, &submission);
+        let body = chat_body(route, history, prompt, &submission, context);
         if body.len() > LIMIT {
             return Err("This conversation is too long. Start a new chat.".into());
         }
@@ -1102,6 +1164,8 @@ mod platform {
             }
             return Err(match (gateway.failed_upstream(), reported) {
                 (true, _) | (false, None) => chat_failure(status),
+                (false, Some(message)) if status == 409 || message.to_ascii_lowercase().contains("already admitted") =>
+                    "TTA AI thought this was a repeat of an earlier question and skipped it. Send it again.".into(),
                 (false, Some(message)) => format!("TTA AI could not answer: {}", clean(&message)),
             });
         }
@@ -1135,11 +1199,14 @@ mod platform {
     const CHAT_INSTRUCTIONS: &str = "You are TTA AI, the learning assistant of The Tech Academy. \
 Help students and staff understand programming and technology. Explain clearly and step by step, \
 prefer guiding questions and hints over complete homework solutions, and keep answers short unless \
-asked for more. You cannot see or change the user's files; suggest the Code tab for work on a project.";
+asked for more. You cannot see or change the user's files; suggest the Code tab for work on a project. \
+Use the facts in [Context] (date, time, time zone, the user's name and allowance) to answer everyday questions \
+directly: for the time in another place, work it out from the user's time and that place's UTC offset. \
+You cannot browse the web; say so only for live facts such as news, prices or weather.";
 
     /// The Responses request Codex itself sends, without tools. Older turns
     /// are dropped first so the request stays inside the model's window.
-    pub(super) fn chat_body(route: Route, history: &[(bool, String)], prompt: &str, request: &str) -> String {
+    pub(super) fn chat_body(route: Route, history: &[(bool, String)], prompt: &str, request: &str, context: &str) -> String {
         const BUDGET: usize = 24_000;
         let mut used = prompt.len();
         let mut kept = Vec::new();
@@ -1156,7 +1223,9 @@ asked for more. You cannot see or change the user's files; suggest the Code tab 
             json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
         }).collect();
         json!({
-            "model": route.model(), "instructions": CHAT_INSTRUCTIONS, "input": input,
+            "model": route.model(),
+            "instructions": if context.is_empty() { CHAT_INSTRUCTIONS.to_owned() } else { format!("{CHAT_INSTRUCTIONS}\n\n[Context]\n{context}") },
+            "input": input,
             "tools": [], "tool_choice": "auto", "parallel_tool_calls": false,
             "store": false, "stream": true, "include": [], "prompt_cache_key": request,
         }).to_string()
@@ -1210,8 +1279,7 @@ asked for more. You cannot see or change the user's files; suggest the Code tab 
     pub fn recent_sessions(device: &NativeDevice, project_id: &str, selected: &Path, limit: usize) -> Vec<CodeSession> {
         let (Some(route), Ok(root)) = (Route::account(device), storage_root()) else { return Vec::new() };
         let Ok(folder) = project_folder(selected, &root) else { return Vec::new() };
-        let sessions = root
-            .join(if cfg!(windows) { "stock-codex-windows" } else { "stock-codex-mac" })
+        let sessions = profiles_root(&root, device.remembered())
             .join(private_profile_id(route, device.seat(), project_id, &folder))
             .join("sessions");
         let mut files = Vec::new();
@@ -1437,9 +1505,15 @@ asked for more. You cannot see or change the user's files; suggest the Code tab 
             let mut completed = false;
             let mut interrupted = false;
             let mut reported: Option<String> = None;
+            let mut stopped = false;
             loop {
                 if Instant::now() >= end || !gateway.device.active() {
                     interrupted = true;
+                    let _ = child.kill();
+                    break;
+                }
+                if STOP_CODE.swap(false, Ordering::AcqRel) {
+                    stopped = true;
                     let _ = child.kill();
                     break;
                 }
@@ -1488,6 +1562,9 @@ asked for more. You cannot see or change the user's files; suggest the Code tab 
             }
             let exit = child.wait();
             done.store(true, Ordering::Release);
+            if stopped {
+                return Err("You stopped the assistant. Edits it already made stay in your folder; see Changes below to undo them.".into());
+            }
             if interrupted {
                 return Err("Codex stopped. Check the local folder for completed edits before sending another request.".into());
             }
@@ -1568,7 +1645,7 @@ asked for more. You cannot see or change the user's files; suggest the Code tab 
                     request.as_reader().read_to_string(&mut body).unwrap();
                     let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
                     assert_eq!(parsed["model"], "claude-sonnet-5-5");
-                    assert!(!body.contains("800 tokens"), "TTA reply-cap guidance must not reach own-key requests");
+                    assert!(!body.contains("Classroom limit") && !body.contains("8,000 tokens"), "TTA reply-cap guidance must not reach own-key requests");
                     calls += 1;
                     let reply = if calls == 1 {
                         assert!(parsed["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "apply_patch"));
@@ -1652,11 +1729,12 @@ asked for more. You cannot see or change the user's files; suggest the Code tab 
                     .timeout(Duration::from_secs(20))
                     .build(),
                 authority: if route == Route::StaffClaude {
-                    Authority::Staff(Grant {
+                    Authority::Staff(std::sync::Mutex::new(Grant {
                         token: "fixture-grant".into(),
                         // Covers first-run elevated sandbox preparation on Windows.
                         ends: Instant::now() + Duration::from_secs(600),
-                    })
+                        project: String::new(),
+                    }))
                 } else {
                     Authority::FixtureStudent
                 },
@@ -1818,10 +1896,11 @@ asked for more. You cannot see or change the user's files; suggest the Code tab 
                 .redirects(0)
                 .timeout(Duration::from_secs(3))
                 .build(),
-            authority: Authority::Staff(Grant {
+            authority: Authority::Staff(std::sync::Mutex::new(Grant {
                 token: "fixture-grant".into(),
                 ends: Instant::now() + Duration::from_secs(60),
-            }),
+                project: String::new(),
+            })),
             device: &device,
             private: "/nonce".into(),
             host: host.clone(),
@@ -1954,14 +2033,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requires_current_remembered_enrollment_for_each_role() {
+    fn shared_and_private_pc_sign_ins_can_both_use_code() {
         let staff = crate::identity::fixture_seat(Role::Staff, "ct183-google-staff-06", false);
-        assert_eq!(account_access(Some(&staff)), Access::SharedDevice);
+        assert_eq!(account_access(Some(&staff)), Access::Ready);
+        let root = Path::new("C:/data");
+        assert_ne!(profiles_root(root, true), profiles_root(root, false), "shared-PC history is kept apart");
         let private_staff =
             crate::identity::fixture_seat(Role::Staff, "ct183-google-staff-06", true);
         assert_eq!(account_access(Some(&private_staff)), Access::Ready);
         let student = crate::identity::fixture_portal(Role::Student, |_, _| panic!("offline test"));
-        assert_eq!(account_access(Some(&student)), Access::SharedDevice);
+        assert_eq!(account_access(Some(&student)), Access::Ready);
         let private_student =
             crate::identity::fixture_seat(Role::Student, "ct183-student-05", true);
         assert_eq!(account_access(Some(&private_student)), Access::Ready);
@@ -2027,7 +2108,7 @@ mod tests {
     fn chat_sends_the_approved_model_without_tools_and_reads_the_streamed_answer() {
         let history = vec![(true, "Hi".to_owned()), (false, "Hello!".to_owned())];
         let body: serde_json::Value =
-            serde_json::from_str(&platform::chat_body(Route::StudentAuto, &history, "What is a loop?", "chat:one")).unwrap();
+            serde_json::from_str(&platform::chat_body(Route::StudentAuto, &history, "What is a loop?", "chat:one", "Now: test")).unwrap();
         assert_eq!(body["model"], "tta-auto");
         assert_eq!(body["tools"], serde_json::json!([]));
         assert_eq!(body["stream"], true);
@@ -2035,11 +2116,12 @@ mod tests {
         assert_eq!(input.len(), 3);
         assert_eq!(input[1]["role"], "assistant");
         assert_eq!(input[2]["content"][0]["text"], "What is a loop?");
+        assert!(body["instructions"].as_str().unwrap().ends_with("[Context]\nNow: test"));
 
         // Older turns are dropped once the conversation outgrows the budget.
         let long = vec![(true, "x".repeat(20_000)), (false, "y".repeat(20_000))];
         let trimmed: serde_json::Value =
-            serde_json::from_str(&platform::chat_body(Route::StaffClaude, &long, "Next", "chat:two")).unwrap();
+            serde_json::from_str(&platform::chat_body(Route::StaffClaude, &long, "Next", "chat:two", "")).unwrap();
         assert_eq!(trimmed["input"].as_array().unwrap().len(), 2);
 
         let stream = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"A loop \"}\n\n\

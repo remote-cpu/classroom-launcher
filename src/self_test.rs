@@ -129,7 +129,7 @@ pub(crate) fn run(device: &NativeDevice, full: bool, mut progress: impl FnMut(&s
     let mut answer = String::new();
     let chat = if project.is_empty() { Err("skipped: no project".to_owned()) } else {
         crate::stock_codex::chat_turn(device, &project, &[], "Reply with exactly the word OK and nothing else.",
-            device.role() == Role::Staff, |text| answer.push_str(text))
+            device.role() == Role::Staff, &crate::chat_context::build(None, device.role() == Role::Staff, None), |text| answer.push_str(text))
     };
     check("Chat answers", at_chat, chat.is_ok() && answer.to_ascii_uppercase().contains("OK"),
         format!("result={:?}\nanswer={:?}", chat.as_ref().err(), answer.chars().take(200).collect::<String>()), &mut checks);
@@ -235,6 +235,85 @@ pub(crate) fn run_from_command_line(full: bool) -> i32 {
     };
     let report = run(&device, full, status);
     if report.passed() == report.checks.len() { 0 } else { 1 }
+}
+
+/// Lists the OpenCode models the TTA server offers this account for each project
+/// (read-only; no AI request). Writes diagnostics/models.txt.
+pub(crate) fn list_models() -> i32 {
+    let Ok(Some(device)) = crate::identity::restore() else { return 3; };
+    let mut out = String::new();
+    match crate::coding::projects(&device) {
+        Err(error) => out.push_str(&format!("projects: {error}\n")),
+        Ok(projects) => for project in projects {
+            out.push_str(&format!("{}: {:?}\n", project.id, crate::coding::hosted_models(&device, &project.id)));
+        },
+    }
+    match device.request("usage", None, None) {
+        Ok(value) => out.push_str(&format!("usage: {value}\n")),
+        Err(error) => out.push_str(&format!("usage: error {:?} {}\n", error.status, error.message)),
+    }
+    if let Some(folder) = crate::diagnostics::folder() { let _ = std::fs::write(folder.join("models.txt"), &out); }
+    0
+}
+
+/// "--try-model <alias>": one tiny request through the TTA "inference" route that OpenCode
+/// uses, to see whether a model (such as astra-6.2) answers on this account's allowance.
+/// Writes diagnostics/try-model.txt with the reply, the provider, model and cost the server reports.
+pub(crate) fn try_model(alias: &str) -> i32 {
+    let Ok(Some(device)) = crate::identity::restore() else { return 3; };
+    let Ok((project, _)) = project_and_folder(&device) else { return 3; };
+    let started = Instant::now();
+    let payload = serde_json::json!({"project": project, "environment": "staging", "model": alias,
+        "prompt": std::env::var("TTA_TRY_PROMPT").ok().filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "Return one JSON object only: {\"text\":\"OK\"}".into())});
+    let submission = format!("project-build-check-{}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let out = match device.request("inference", Some(payload), Some(&submission)) {
+        Ok(value) => format!("model {alias}: ANSWERED in {:.1}s\nprovider: {}\nmodel: {}\ncost_upper_usd: {}\nreply: {}\n",
+            started.elapsed().as_secs_f32(), value["provider"], value["model"], value["cost_upper_usd"],
+            value["content"].as_str().map(|t| t.chars().take(300).collect::<String>()).unwrap_or_else(|| "(none)".into())),
+        Err(error) => format!("model {alias}: REFUSED in {:.1}s\nstatus: {:?}\nmessage: {}\n",
+            started.elapsed().as_secs_f32(), error.status, error.message),
+    };
+    crate::diagnostics::log(&format!("try-model: {}", out.lines().next().unwrap_or_default()));
+    if let Some(folder) = crate::diagnostics::folder() {
+        let path = folder.join("try-model.txt");
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::write(path, old + &out + "\n");
+    }
+    0
+}
+
+/// One Chat request whose answer needs about 2,000 tokens, to show the gateway's
+/// per-reply limit. Writes the result to diagnostics/reply-limit.txt.
+pub(crate) fn check_reply_limit() -> i32 {
+    let log = |text: &str| crate::diagnostics::log(&format!("reply-limit check: {text}"));
+    let device = match crate::identity::restore() {
+        Ok(Some(device)) => device,
+        _ => { log("no remembered sign-in on this PC"); return 3; }
+    };
+    let project = match project_and_folder(&device) {
+        Ok((project, _)) => project,
+        Err(error) => { log(&error); return 3; }
+    };
+    let started = Instant::now();
+    let mut answer = String::new();
+    let result = crate::stock_codex::chat_turn(&device, &project, &[],
+        "Write every whole number from 1 to 900 in order, separated by single spaces, on one line. Output nothing else.",
+        device.role() == Role::Staff, "", |text| answer.push_str(text));
+    let numbers: Vec<u32> = answer.split_whitespace().filter_map(|word| word.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect();
+    let highest = numbers.iter().copied().max().unwrap_or(0);
+    let verdict = match (&result, highest) {
+        (Ok(()), 900) => "RAISED: the full reply of about 2,000 tokens came through.".to_owned(),
+        (_, n) if n >= 600 => format!("PARTLY RAISED: the reply reached {n} of 900 (more than the old ~1,000-token limit allows)."),
+        (_, n) => format!("NOT RAISED: the reply stopped at {n} of 900, which matches the old ~1,000-token limit."),
+    };
+    let report = format!("{verdict}\nresult: {:?}\nnumbers received: {}\ntime: {:.1}s\n", result.err(), numbers.len(), started.elapsed().as_secs_f32());
+    log(&report.replace('\n', " | "));
+    if let Some(folder) = crate::diagnostics::folder() {
+        let _ = std::fs::write(folder.join("reply-limit.txt"), &report);
+    }
+    if highest == 900 { 0 } else { 1 }
 }
 
 #[cfg(test)]

@@ -44,6 +44,12 @@
       <button type="button" data-tab="code"><span class="tab-icon" aria-hidden="true">🧑‍💻</span>Code</button>
       <button type="button" data-tab="apps"><span class="tab-icon" aria-hidden="true">🧩</span>Apps</button>
     </nav>
+    <div class="segmented view-switch" role="group" aria-label="View">
+      <button type="button" data-view-choice="simple" aria-label="Simple view" title="Just the essentials, larger text">Simple</button>
+      <button type="button" data-view-choice="standard" aria-label="Standard view" title="The usual layout">Standard</button>
+      <button type="button" data-view-choice="advanced" aria-label="Advanced view" title="Everything: model, allowance details, tools and diagnostics">Advanced</button>
+    </div>
+    <button type="button" class="update-pill" id="update-pill" data-command="open-update" hidden title="Opens the download page in your browser"></button>
     <div class="account">
       <button type="button" id="account-button" aria-haspopup="true" aria-expanded="false" aria-controls="account-menu">
         <span class="avatar" id="avatar" aria-hidden="true">T</span><span class="who-name" id="account-short"></span>
@@ -92,20 +98,37 @@
 
   <!-- Home -->
   <main id="home" class="page" hidden aria-labelledby="home-title">
-    <h1 id="home-title">Welcome back</h1>
-    <p class="page-sub">Pick up where you left off.</p>
+    <section class="home-hero" aria-labelledby="home-title">
+      <div class="hero-art" aria-hidden="true">
+        <span class="orb o1"></span><span class="orb o2"></span><span class="orb o3"></span>
+        <span class="spark s1">✦</span><span class="spark s2">✧</span><span class="spark s3">✦</span>
+        <span class="float-card f1">&lt;/&gt;</span><span class="float-card f2">{ }</span><span class="float-card f3">AI</span>
+      </div>
+      <div class="hero-copy">
+        <p class="overline" id="home-kicker">Welcome</p>
+        <h1 id="home-title">Welcome back</h1>
+        <p class="page-sub" id="home-sub">Pick up where you left off.</p>
+        <form class="home-ask" id="home-ask">
+          <label for="home-ask-input" class="sr-only">Ask TTA AI</label>
+          <input id="home-ask-input" type="text" maxlength="8000" autocomplete="off" placeholder="Ask TTA AI anything…">
+          <button type="submit" class="primary" id="home-ask-send">Ask</button>
+        </form>
+        <div class="suggestions home-ideas" id="home-ideas"></div>
+        <div class="home-stats" id="home-stats"></div>
+      </div>
+    </section>
     <div class="card notice" id="setup-notice" hidden>
       <p><strong>Finish setting up this PC.</strong> <span class="muted" id="notice-text"></span></p>
       <button type="button" class="primary" data-tab="setup">Continue setup</button>
     </div>
     <section class="recent" id="recent" aria-labelledby="recent-title">
       <div class="recent-grid">
-        <div class="card panel recent-panel">
-          <div class="panel-head"><h2 id="recent-title"><span class="ri-icon" aria-hidden="true">💬</span>Recent chats</h2><button type="button" class="link" data-command="chat-clear" data-then-tab="chat">New chat</button></div>
+        <div class="card panel recent-panel chats-panel">
+          <div class="panel-head"><h2 id="recent-title"><span class="ri-icon" aria-hidden="true">💬</span>Chats</h2><button type="button" class="link" data-command="chat-clear" data-then-tab="chat">New chat</button></div>
           <ul class="recent-list" id="recent-chats"></ul>
         </div>
-        <div class="card panel recent-panel">
-          <div class="panel-head"><h2><span class="ri-icon" aria-hidden="true">🧑‍💻</span>Recent coding</h2><button type="button" class="link" data-tab="code">Open Code</button></div>
+        <div class="card panel recent-panel code-panel">
+          <div class="panel-head"><h2><span class="ri-icon" aria-hidden="true">🧑‍💻</span>Coding</h2><button type="button" class="link" data-tab="code">Open Code</button></div>
           <ul class="recent-list" id="recent-code"></ul>
         </div>
       </div>
@@ -117,8 +140,8 @@
         <h2 id="continue-title">Continue your project</h2>
         <div class="meta"><span id="home-project"></span><span class="path" id="home-folder"></span></div>
         <div class="actions"><button type="button" class="primary big" data-tab="code" id="home-code">Open Code</button>
-          <button type="button" data-tab="chat">Ask TTA AI</button>
-          <button type="button" data-command="open-folder">Show files</button></div>
+          <button type="button" data-open-projects>Open project…</button>
+          <button type="button" data-command="open-folder" class="not-simple">Show files</button></div>
       </section>
       <section class="card panel" aria-labelledby="myapps-title">
         <h2 id="myapps-title">My apps</h2>
@@ -129,20 +152,34 @@
   </main>
 
   <!-- Chat -->
-  <main id="chat" class="page" hidden aria-labelledby="chat-title">
+  <main id="chat" class="page chat-page" hidden aria-labelledby="chat-title">
+   <aside class="card chat-side" aria-label="Your chats">
+     <button type="button" class="primary new-chat" data-command="chat-clear">＋ New chat</button>
+     <p class="overline side-title">Recent</p>
+     <ul class="side-list" id="chat-history"></ul>
+   </aside>
+   <div class="chat-main">
     <div class="card code-head">
-      <div class="where"><strong id="chat-title">Ask TTA AI</strong><span class="small muted">Questions, explanations and hints. TTA AI can’t see your files — use Code for project work.</span></div>
-      <button type="button" data-command="chat-clear">New chat</button>
+      <div class="where"><strong id="chat-title">Ask TTA AI</strong><span class="small muted">Questions, explanations and hints. TTA AI can’t see your files — use Code for project work.</span>
+        <span class="small muted adv-only" id="chat-model"></span></div>
+      <label class="model-pick not-simple" title="Which AI answers in Chat"><span class="sr-only">Chat model</span><select id="chat-model-select"></select></label>
+      <button type="button" data-command="chat-clear" class="narrow-only">New chat</button>
     </div>
     <section class="card chat" aria-label="Ask TTA AI">
       <div class="transcript" id="chat-log" role="log" aria-live="polite" tabindex="0"></div>
       <form class="composer" id="chat-form">
         <label for="chat-prompt" class="sr-only">Ask TTA AI</label>
-        <textarea id="chat-prompt" rows="2" maxlength="900" placeholder="Ask a question…" required></textarea>
-        <button type="submit" class="primary big" id="chat-send" data-command="chat-prompt">Send</button>
-        <p class="hint" id="chat-hint">Press Ctrl+Enter to send.</p>
+        <div class="attached" id="chat-files" hidden></div>
+        <textarea id="chat-prompt" rows="2" maxlength="8000" placeholder="Ask a question…" required></textarea>
+        <div class="composer-actions">
+          <button type="button" class="icon-button" data-command="chat-attach" id="chat-attach" title="Attach text or code files" aria-label="Attach files">📎</button>
+          <button type="submit" class="primary big" id="chat-send" data-command="chat-prompt">Send</button>
+          <button type="button" class="stop big" id="chat-stop" data-command="chat-stop" hidden>■ Stop</button>
+        </div>
+        <p class="hint" id="chat-hint">Press Enter to send, Shift+Enter for a new line.</p>
       </form>
     </section>
+   </div>
   </main>
 
   <!-- Code -->
@@ -150,8 +187,9 @@
     <h1 id="code-title" class="sr-only">Code</h1>
     <div class="card code-head">
       <div class="where"><strong id="code-project"></strong><span class="path" id="code-folder"></span></div>
-      <button type="button" data-command="open-folder">Show files</button>
-      <button type="button" data-command="folder">Change folder</button>
+      <button type="button" data-command="run-project" title="Open the web page, or start the Node or Python app">▶ Run</button>
+      <button type="button" data-command="open-folder" class="not-simple">Show files</button>
+      <button type="button" data-open-projects>Open project…</button>
       <button type="button" data-command="close-codex" id="code-new">New conversation</button>
       <div class="pages" id="code-pages" hidden>
         <span class="pages-label">🌐 Web pages in this folder</span>
@@ -162,12 +200,24 @@
       <div class="transcript" id="transcript" role="log" aria-live="polite" tabindex="0"></div>
       <form class="composer" id="codex-form">
         <label for="codex-prompt" class="sr-only">Ask the coding assistant</label>
-        <textarea id="codex-prompt" rows="2" maxlength="900" placeholder="Ask the assistant to create, change or test something…" required></textarea>
-        <button type="submit" class="primary big" id="codex-send">Send</button>
+        <textarea id="codex-prompt" rows="2" maxlength="8000" placeholder="Ask the assistant to create, change or test something…" required></textarea>
+        <div class="composer-actions">
+          <button type="button" class="icon-button" data-command="code-attach" id="code-attach" title="Add files or pictures to your project" aria-label="Add files">📎</button>
+          <button type="submit" class="primary big" id="codex-send">Send</button>
+          <button type="button" class="stop big" id="code-stop" data-command="code-stop" hidden>■ Stop</button>
+        </div>
         <p class="hint" id="composer-hint">Press Ctrl+Enter to send. Files stay in your project folder.</p>
+        <p class="hint allowance" id="allowance" hidden></p>
+        <label class="model-pick code-model not-simple" id="code-model-row" hidden>AI for Code: <select id="code-model-select"></select></label>
       </form>
     </section>
-    <details class="more">
+    <section class="card changes" id="changes" hidden aria-label="Files the assistant changed">
+      <div class="changes-head"><strong id="changes-title">Changes</strong>
+        <button type="button" data-command="undo-changes" id="undo-changes" title="Put these files back as they were before the last request">↶ Undo all</button>
+        <button type="button" data-command="clear-changes" title="Hide this list">Done</button></div>
+      <ul class="change-list" id="change-list"></ul>
+    </section>
+    <details class="more not-simple" id="code-more">
       <summary>More options</summary>
       <div class="card panel">
         <div class="row"><button type="button" data-command="stage">Send folder to preview…</button>
@@ -201,7 +251,7 @@
     </div>
   </main>
 </div>
-<p id="toast" class="toast" role="status" aria-live="polite" hidden></p>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden><span id="toast-text"></span><button type="button" id="toast-close" class="toast-close" aria-label="Close this notice" title="Close">×</button></div>
 <div id="consent" class="modal" hidden>
   <div class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="consent-title" aria-describedby="consent-text">
     <div class="modal-icon" aria-hidden="true">🛡️</div>
@@ -224,6 +274,28 @@
     <p class="report-note" id="report-note">The report is saved on this PC only. Nothing is sent anywhere. Its folder opens afterwards so you can check it, delete the picture, or pass it to your TTA teacher or administrator.</p>
     <div class="modal-actions"><button type="button" data-close-report>Cancel</button><button type="submit" class="primary">Save report</button></div>
   </form>
+</div>
+<div id="projects" class="modal" hidden>
+  <div class="card modal-card report-card" role="dialog" aria-modal="true" aria-labelledby="projects-title">
+    <h2 id="projects-title">Open a project</h2>
+    <form id="clone-form" class="own-key-form">
+      <label for="clone-link">From GitHub</label>
+      <input type="text" id="clone-link" autocomplete="off" spellcheck="false" maxlength="300" placeholder="https://github.com/owner/project" required>
+      <div class="row"><button type="submit" class="primary" id="clone-button">Download and open</button></div>
+      <p class="report-note">The project is downloaded to C:\TTA Projects. Public projects work straight away; private ones need Git with your GitHub sign-in on this PC.</p>
+    </form>
+    <div class="own-key-form">
+      <label>From this PC</label>
+      <div class="row"><button type="button" data-command="folder">Choose a folder…</button></div>
+      <p class="report-note">Any kind of project: a website, Python, Node, a game and more. Folders inside Documents, Desktop or OneDrive are copied to C:\TTA Projects first, because the assistant can't work there.</p>
+    </div>
+    <div class="own-key-form" id="recent-projects-block" hidden>
+      <label>Recent projects</label>
+      <div class="recent-projects" id="recent-projects"></div>
+    </div>
+    <p class="report-note" id="projects-busy" hidden>Working on it… this can take a minute for big projects.</p>
+    <div class="modal-actions"><button type="button" data-close-projects class="primary">Close</button></div>
+  </div>
 </div>
 <div id="own-keys" class="modal" hidden>
   <div class="card modal-card report-card" role="dialog" aria-modal="true" aria-labelledby="own-keys-title">
@@ -263,6 +335,12 @@
           <button type="button" data-mode-choice="dark">Dark</button>
         </div>
       </div>
+    </div>
+    <p class="overline">View</p>
+    <div class="view-cards" role="group" aria-label="View">
+      <button type="button" class="style-card" data-view-choice="simple"><strong>Simple</strong><small>Essentials only, larger text. Good for beginners.</small></button>
+      <button type="button" class="style-card" data-view-choice="standard"><strong>Standard</strong><small>The usual layout.</small></button>
+      <button type="button" class="style-card" data-view-choice="advanced"><strong>Advanced</strong><small>Model, allowance details, tools and diagnostics.</small></button>
     </div>
     <p class="overline">Wallpaper <span class="look-hint" id="look-hint"></span></p>
     <div class="wallpapers" id="wallpapers" role="group" aria-label="Wallpaper"></div>

@@ -1379,7 +1379,7 @@ fn send_coding_prompt() {
         };
         if prompt.is_empty() { return None; }
         if prompt.len() > crate::onboarding_ui::MAX_PROMPT_BYTES {
-            crate::onboarding_ui::append(&mut chat.transcript, "Use a shorter prompt, up to 900 bytes.");
+            crate::onboarding_ui::append(&mut chat.transcript, "Use a shorter prompt, up to 8,000 characters.");
             render_coding_log(chat);
             return None;
         }

@@ -28,6 +28,18 @@ pub(super) enum Command {
     Setup,
     ChatPrompt(String),
     ChatClear,
+    /// "" for the account's default Chat route, otherwise a hosted model alias.
+    ChatModel(String),
+    ChatStop,
+    ChatRetry,
+    ChatEdit,
+    ChatAttach,
+    ChatDetach(usize),
+    CodeStop,
+    CodeAttach,
+    UndoChanges,
+    ClearChanges,
+    OpenUpdate,
     OpenChat(String),
     ForgetChat(String),
     OpenCodeSession(String),
@@ -44,6 +56,9 @@ pub(super) enum Command {
     OwnKeySave(OwnKeyInput),
     OwnKeyRemove(String),
     OwnKeyUse(String),
+    CloneRepo(String),
+    RunProject,
+    OpenRecent(String),
     CodingPrompt(String),
     CloseCodex,
     Project(String),
@@ -114,7 +129,7 @@ impl View {
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
             .with_custom_protocol("tta-classroom".into(), |_, request| assets(request))
             .with_ipc_handler(move |message| {
-                if message.uri().to_string() == PAGE && message.body().len() <= 1024 {
+                if message.uri().to_string() == PAGE && message.body().len() <= 32_768 {
                     if let (Ok(command), Ok(mut queue)) =
                         (serde_json::from_str(message.body()), queue.try_borrow_mut())
                     {

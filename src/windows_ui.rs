@@ -274,6 +274,10 @@ fn show(hwnd: Handle, id: u16, on: bool) {
         ShowWindow(ctrl(hwnd, id), if on { 5 } else { 0 });
     }
 }
+/// A Yes/No question before any window exists (used by the installer). 6 means Yes.
+pub(crate) fn ask_question(title: &str, text: &str) -> i32 {
+    ask(null_mut(), title, text, 0x24)
+}
 fn ask(hwnd: Handle, title: &str, text: &str, style: u32) -> i32 {
     unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), wide(title).as_ptr(), style) }
 }
@@ -305,25 +309,39 @@ fn read_path(buffer: &[u16]) -> PathBuf {
     OsString::from_wide(&buffer[..end]).into()
 }
 
-/// Appearance: "<style>-<mode>", style adult|kids, mode auto|light|dark.
-/// "style-mode" or "style-mode-artwork", e.g. "kids-dark-scifi".
+/// Appearance: "<style>-<mode>[-<artwork>[-<view>]]": style adult|kids, mode auto|light|dark,
+/// view simple|standard|advanced, e.g. "kids-dark-scifi-simple".
 fn valid_theme(theme: &str) -> bool {
     let mut parts = theme.split('-');
     matches!(parts.next(), Some("adult" | "kids"))
         && matches!(parts.next(), Some("auto" | "light" | "dark"))
         && parts.next().map_or(true, |art| matches!(art, "none" | "game" | "movies" | "cartoon" | "scifi" | "bangladesh" | "ocean" | "aurora" | "waves" | "mountains" | "dhaka" | "teagarden" | "circuit" | "dinosaurs" | "jungle" | "candy"))
+        && parts.next().map_or(true, |view| matches!(view, "simple" | "standard" | "advanced"))
         && parts.next().is_none()
 }
-fn theme_file() -> Option<PathBuf> {
-    crate::identity::storage_root().ok().map(|root| root.join("ui-theme.txt"))
+/// The look is saved per account ("staff-<seat>"), so people sharing a PC each keep theirs.
+fn theme_file(owner: Option<&str>) -> Option<PathBuf> {
+    let name = match owner {
+        Some(owner) => format!("ui-theme-{}.txt", owner.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(80).collect::<String>()),
+        None => "ui-theme.txt".into(),
+    };
+    crate::identity::storage_root().ok().map(|root| root.join(name))
+}
+fn read_theme(owner: Option<&str>) -> Option<String> {
+    theme_file(owner).and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| text.trim().to_owned()).filter(|theme| valid_theme(theme))
 }
 fn load_theme() -> String {
-    theme_file().and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| text.trim().to_owned()).filter(|theme| valid_theme(theme))
-        .unwrap_or_else(|| "adult-auto".into())
+    read_theme(None).unwrap_or_else(|| "adult-auto".into())
 }
-fn save_theme(theme: &str) {
-    if let Some(path) = theme_file() { let _ = crate::checkout::atomic(&path, theme); }
+/// The account's own look; a first-time account starts from this PC's look, or the role's look:
+/// Playful with the Ocean artwork for students, Classic with Aurora for staff.
+fn account_theme(owner: &str, student: bool) -> String {
+    read_theme(Some(owner)).or_else(|| read_theme(None))
+        .unwrap_or_else(|| if student { "kids-auto-ocean-standard".into() } else { "adult-auto-aurora-standard".into() })
+}
+fn save_theme(owner: Option<&str>, theme: &str) {
+    if let Some(path) = theme_file(owner) { let _ = crate::checkout::atomic(&path, theme); }
 }
 
 /// Codex keeps the user profile private on Windows, so projects live in
@@ -373,6 +391,36 @@ fn pick_application(hwnd: Handle) -> Option<PathBuf> {
     (unsafe { GetOpenFileNameW(&mut info) } != 0).then(|| read_path(&input))
 }
 
+/// A short, stable name for a folder path.
+fn short_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).iter().take(10).map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Lets the user pick one or more files.
+fn pick_files(hwnd: Handle, title: &str, filter: &str) -> Vec<PathBuf> {
+    let mut input = vec![0u16; 65_536];
+    let title = wide(title);
+    let filter = wide(filter);
+    let mut info: FileName = unsafe { zeroed() };
+    info.size = size_of::<FileName>() as u32;
+    info.owner = hwnd;
+    info.title = title.as_ptr();
+    info.filter = filter.as_ptr();
+    info.file = input.as_mut_ptr();
+    info.file_size = input.len() as u32;
+    // Existing files, several at once, Explorer style, keep the app's working directory.
+    info.flags = 0x00081800 | 0x200 | 0x80000;
+    if unsafe { GetOpenFileNameW(&mut info) } == 0 { return Vec::new(); }
+    let parts: Vec<String> = input.split(|&unit| unit == 0).take_while(|part| !part.is_empty())
+        .map(String::from_utf16_lossy).collect();
+    match parts.as_slice() {
+        [] => Vec::new(),
+        [one] => vec![PathBuf::from(one)],
+        [folder, names @ ..] => names.iter().map(|name| PathBuf::from(folder).join(name)).collect(),
+    }
+}
+
 type Catalogue = (Vec<(Listing, AppStatus)>, HashSet<String>, Vec<Project>, Option<AccountProfile>);
 
 enum Event {
@@ -385,11 +433,17 @@ enum Event {
     CodexEvent(crate::stock_codex::CodingEvent),
     ChatDelta(u64, String),
     ChatFinished(u64, Result<(), String>),
+    CodeSnapshot(crate::changes::Snapshot),
+    UpdateAvailable(String, String),
     SelfTestProgress(String),
     SelfTestDone(String, Option<PathBuf>),
     ReportInbox(bool),
     ReportSent(Result<String, String>),
     OwnKeySaved(&'static str, Result<String, String>),
+    /// A cloned or copied project is ready: (TTA project, folder, where it came from).
+    ProjectReady(String, Result<(PathBuf, &'static str), String>),
+    /// The account's TTA AI allowance, from the TTA server.
+    Usage(serde_json::Value),
     ComponentProgress(String),
     ComponentsFinished(Result<PathBuf, String>),
     SetupPhase(Session, &'static str),
@@ -415,6 +469,10 @@ struct AskChat {
     turn: u64,
     /// Set once the conversation is saved to the history.
     id: Option<String>,
+    /// A hosted model alias chosen in Chat; None uses the account's default route.
+    model: Option<String>,
+    /// Text files attached to the next question: (name, contents).
+    files: Vec<(String, String)>,
 }
 
 /// Recent Chat and Code work for the Home page, filled in as it is needed.
@@ -466,6 +524,11 @@ struct Window {
     snapshot: Option<Vec<u8>>,
     /// The TTA report inbox answered, so reports can also be sent to TTA.
     report_inbox: bool,
+    /// A GitHub clone or project copy is running.
+    project_busy: bool,
+    usage: Option<serde_json::Value>,
+    /// (account, look) so the saved look is read from disk once per account.
+    account_look: std::cell::RefCell<Option<(String, String)>>,
     installing_components: bool,
     component_progress: String,
     components_ready: bool,
@@ -482,6 +545,14 @@ struct Window {
     members: HashSet<String>,
     tab: LibraryTab,
     installing: Option<String>,
+    /// The project folder before the current or last Code request, for the Changes panel.
+    code_snapshot: Option<crate::changes::Snapshot>,
+    code_changes: Vec<crate::changes::Change>,
+    /// A newer portal release: (version, page).
+    update: Option<(String, String)>,
+    /// Files just added for Code, which the page mentions in the message box.
+    code_attached: Vec<String>,
+    attach_counter: u64,
 }
 thread_local! {
     static GUI: RefCell<Option<Window>> = const { RefCell::new(None) };
@@ -520,6 +591,9 @@ impl Window {
             self_testing: false,
             snapshot: None,
             report_inbox: false,
+            project_busy: false,
+            usage: None,
+            account_look: Default::default(),
             installing_components: false,
             component_progress: String::new(),
             components_ready: crate::components::codex_cli_available(),
@@ -528,6 +602,11 @@ impl Window {
             web: None,
             web_ready: false,
             smoke_complete: false,
+            code_snapshot: None,
+            code_changes: Vec::new(),
+            update: None,
+            code_attached: Vec::new(),
+            attach_counter: 0,
             hosted_models: Vec::new(),
             folder: None,
             device: None,
@@ -832,7 +911,8 @@ impl Window {
     }
     fn ask_prompt(&mut self, hwnd: Handle, prompt: String) {
         let prompt = prompt.trim().to_owned();
-        if self.ask.running || prompt.is_empty() || prompt.len() > crate::onboarding_ui::MAX_PROMPT_BYTES { return; }
+        // Typed questions are limited in the page; retried ones may also carry attached files.
+        if self.ask.running || prompt.is_empty() || prompt.len() > 40_000 { return; }
         let Some(device) = self.device.clone().filter(|device| device.active()) else { return; };
         let Some(project) = self.selected_project(hwnd)
             .filter(|project| ["read", "infer"].iter().all(|permission| project.permissions.contains(*permission))) else {
@@ -846,18 +926,82 @@ impl Window {
         }
         let history = self.ask.messages.iter()
             .filter(|(user, text)| *user || !text.starts_with('\u{26a0}')).cloned().collect::<Vec<_>>();
+        // Attached files go with this question and are kept in the saved conversation.
+        let mut prompt = prompt;
+        for (name, text) in std::mem::take(&mut self.ask.files) {
+            prompt.push_str(&format!("\n\n[Attached file: {name}]\n```\n{text}\n```"));
+        }
         self.ask.messages.push((true, prompt.clone()));
         self.ask.running = true;
         self.ask.partial.clear();
         self.ask.turn += 1;
         let (turn, tx, staff) = (self.ask.turn, self.sender.clone(), device.role() == Role::Staff);
+        let name = self.profile.as_ref().and_then(|profile| profile.display_name.clone());
+        let context = crate::chat_context::build(name.as_deref(), staff, self.usage.as_ref());
+        let model = self.ask.model.clone().filter(|alias| self.hosted_models.contains(alias));
         thread::spawn(move || {
-            let result = crate::stock_codex::chat_turn(&device, &project.id, &history, &prompt, staff, |text| {
-                let _ = tx.send(Event::ChatDelta(turn, text.to_owned()));
-            });
+            let result = match model {
+                Some(alias) => crate::hosted_chat::ask(&device, &project.id, &alias, &history, &prompt, &context)
+                    .map(|text| { let _ = tx.send(Event::ChatDelta(turn, text)); }),
+                None => crate::stock_codex::chat_turn(&device, &project.id, &history, &prompt, staff, &context, |text| {
+                    let _ = tx.send(Event::ChatDelta(turn, text.to_owned()));
+                }),
+            };
             let _ = tx.send(Event::ChatFinished(turn, result));
         });
     }
+    /// Adds text or code files to the next Chat question.
+    fn attach_to_chat(&mut self, hwnd: Handle) {
+        const EACH: u64 = 24_000;
+        const TOTAL: usize = 30_000;
+        let mut skipped = Vec::new();
+        for path in pick_files(hwnd, "Attach files to your question", "Text and code files\0*.txt;*.md;*.csv;*.json;*.html;*.htm;*.css;*.js;*.ts;*.jsx;*.tsx;*.py;*.java;*.c;*.cpp;*.h;*.cs;*.rs;*.go;*.php;*.rb;*.sql;*.xml;*.yml;*.yaml;*.log\0All files\0*.*\0") {
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let used: usize = self.ask.files.iter().map(|(_, text)| text.len()).sum();
+            let text = std::fs::metadata(&path).ok().filter(|meta| meta.len() <= EACH)
+                .and_then(|_| std::fs::read(&path).ok()).and_then(|bytes| String::from_utf8(bytes).ok());
+            match text {
+                Some(text) if used + text.len() <= TOTAL && self.ask.files.len() < 8 => self.ask.files.push((name, text)),
+                _ => skipped.push(name),
+            }
+        }
+        if !skipped.is_empty() {
+            self.status(hwnd, &format!("Chat could not attach {}: it reads text and code files up to about 24 KB in total. To use pictures or bigger files, attach them in Code.", skipped.join(", ")));
+        }
+    }
+
+    /// Copies chosen files (pictures too) into the project's attachments folder for Code.
+    fn attach_to_code(&mut self, hwnd: Handle) {
+        let Some(folder) = self.code_folder(hwnd).filter(|folder| folder.is_dir()) else {
+            self.status(hwnd, "Choose your project folder first.");
+            return;
+        };
+        let paths = pick_files(hwnd, "Add files to your project", "All files\0*.*\0Pictures\0*.png;*.jpg;*.jpeg;*.gif;*.svg;*.webp\0");
+        if paths.is_empty() { return; }
+        let target = folder.join("attachments");
+        if std::fs::create_dir_all(&target).is_err() {
+            self.status(hwnd, "Could not create the attachments folder in your project.");
+            return;
+        }
+        let mut added = Vec::new();
+        for path in paths {
+            let Some(name) = path.file_name() else { continue };
+            let meta = std::fs::metadata(&path);
+            if meta.as_ref().map_or(true, |meta| meta.len() > 50 * 1024 * 1024) {
+                self.status(hwnd, &format!("{} is larger than 50 MB and was not added.", name.to_string_lossy()));
+                continue;
+            }
+            if std::fs::copy(&path, target.join(name)).is_ok() {
+                added.push(format!("attachments/{}", name.to_string_lossy()));
+            }
+        }
+        if !added.is_empty() {
+            self.code_attached = added;
+            self.attach_counter += 1;
+            self.status(hwnd, "Added to your project's attachments folder. They are mentioned in your message.");
+        }
+    }
+
     /// Loads this account's saved chats the first time they are needed.
     fn recent_for(&self, device: &NativeDevice) -> std::cell::RefMut<'_, RecentWork> {
         let mut recent = self.recent.borrow_mut();
@@ -888,7 +1032,7 @@ impl Window {
         let saved = self.recent_for(&device).chats.iter().find(|chat| chat.id == id).cloned();
         if let Some(chat) = saved {
             self.ask = AskChat { messages: chat.messages, consented: self.ask.consented, turn: self.ask.turn + 1,
-                id: Some(chat.id), ..AskChat::default() };
+                id: Some(chat.id), model: self.ask.model.clone(), ..AskChat::default() };
         }
     }
 
@@ -1125,6 +1269,8 @@ impl Window {
         thread::spawn(move || {
             let result = (|| {
                 let identity = if restore {
+                    // Code history left by a shared-PC session that never signed out.
+                    crate::stock_codex::forget_shared_sessions();
                     identity::restore()?
                 } else {
                     Some(identity::sign_in(remember, browser)?)
@@ -1531,9 +1677,15 @@ Publisher
         let (project, folder, session) = (chat.project.clone(), chat.folder.clone(), chat.session.clone());
         self.codex_open = true;
         self.status(hwnd, "Codex is working in your selected local folder…");
+        self.code_changes.clear();
         let tx = self.sender.clone();
         let prompt = prompt.to_owned();
+        let store = crate::identity::storage_root().ok().map(|root| root.join("code-snapshots")
+            .join(short_hash(&folder.display().to_string())));
         thread::spawn(move || {
+            if let Some(store) = store {
+                let _ = tx.send(Event::CodeSnapshot(crate::changes::Snapshot::take(&folder, &store)));
+            }
             let result = crate::stock_codex::run_turn(
                 &device, &project, &folder, &prompt, session.as_deref(), device.role() == Role::Staff,
                 |event| { let _ = tx.send(Event::CodexEvent(event)); },
@@ -1566,6 +1718,7 @@ Publisher
             ("setup", approved && !self.busy && !self.codex_open && !self.editor_open
                 && !self.installing_components && !self.setup_running),
             ("open-folder", approved && selected.as_ref().is_some_and(|project| self.folder_for(&project.id).is_some())),
+            ("run-project", approved && selected.as_ref().is_some_and(|project| self.folder_for(&project.id).is_some())),
             ("coding-prompt", approved && self.components_ready && !self.codex_open && !self.editor_open
                 && !self.installing_components
                 && selected.as_ref().is_some_and(|project| self.folder_for(&project.id).is_some())),
@@ -1574,6 +1727,17 @@ Publisher
             ("chat-clear", approved && !self.ask.running && !self.ask.messages.is_empty()),
             ("install-codex", !self.installing_components && !self.codex_open),
             ("close-codex", !self.codex_open && self.codex_chat.is_some()),
+            ("chat-attach", approved && !self.ask.running),
+            ("chat-retry", approved && !self.ask.running && self.ask.messages.iter().any(|(mine, _)| *mine)),
+            ("chat-edit", approved && !self.ask.running && self.ask.messages.iter().any(|(mine, _)| *mine)),
+            ("chat-stop", approved && self.ask.running),
+            ("code-stop", approved && self.codex_open),
+            ("code-attach", approved && !self.codex_open
+                && selected.as_ref().is_some_and(|project| self.folder_for(&project.id).is_some())),
+            ("undo-changes", approved && !self.codex_open && !self.code_changes.is_empty()
+                && self.code_snapshot.as_ref().is_some_and(|snapshot| snapshot.can_undo())),
+            ("clear-changes", true),
+            ("open-update", self.update.is_some()),
             ("open-diagnostics", true),
             ("report-problem", true),
             ("run-self-test", approved && !self.self_testing && !self.codex_open && self.components_ready),
@@ -1626,12 +1790,20 @@ Publisher
             "ready": {"tools": self.components_ready, "project": setup[2], "folder": setup[3]},
             "setupRunning": self.setup_running,
             "recent": if approved { self.recent_json(hwnd) } else { serde_json::json!(null) },
-            "theme": self.theme, "chatConsented": self.ask.consented, "codexConsented": self.codex_consented,
+            "theme": match account { Some(device) => self.cached_account_theme(device), None => self.theme.clone() },
+            "role": role.map(str::to_ascii_lowercase), "chatConsented": self.ask.consented, "codexConsented": self.codex_consented,
             "hostedModel": role == Some("Staff"),
             "chat": if approved { Some(serde_json::json!({
                 "messages": self.ask.messages.iter().map(|(user, text)| serde_json::json!({"me": user, "text": text})).collect::<Vec<_>>(),
                 "partial": self.ask.partial, "running": self.ask.running,
+                "model": self.ask.model, "files": self.ask.files.iter().map(|(name, text)| serde_json::json!({"name": name, "size": text.len()})).collect::<Vec<_>>(),
             })) } else { None },
+            "chatModels": if approved && self.model_project.is_some() && self.model_project == selected.as_ref().map(|project| project.id.clone()) {
+                self.hosted_models.iter().map(|alias| serde_json::json!({"alias": alias, "label": crate::hosted_chat::label(alias)})).collect::<Vec<_>>() } else { Vec::new() },
+            "changes": if approved { serde_json::json!({"files": self.code_changes,
+                "canUndo": self.code_snapshot.as_ref().is_some_and(|snapshot| snapshot.can_undo())}) } else { serde_json::json!(null) },
+            "attached": {"files": self.code_attached, "counter": self.attach_counter},
+            "update": self.update.as_ref().map(|(version, _)| version),
             "setupStatus": if self.installing_components { self.component_progress.clone() } else { self.setup_status.clone() },
             "apps": apps, "controls": controls, "canApps": can_apps, "installing": self.installing,
             "projects": projects, "selectedProject": if approved { selected.map(|project| project.id) } else { None },
@@ -1643,6 +1815,9 @@ Publisher
             })) } else { None },
             "reportInbox": self.report_inbox,
             "ownKeys": if role == Some("Staff") { Some(crate::own_keys::status()) } else { None },
+            "recentProjects": if approved { crate::projects::recent() } else { Vec::new() },
+            "projectBusy": self.project_busy,
+            "usage": if approved { self.usage.clone() } else { None },
             "pages": if approved { self.code_folder(hwnd).filter(|folder| folder.is_dir())
                 .map(|folder| self.web_pages(&folder)).unwrap_or_default().into_iter()
                 .map(|(path, updated)| serde_json::json!({"path": path, "updated": updated})).collect::<Vec<_>>() } else { Vec::new() },
@@ -1660,6 +1835,13 @@ Publisher
                     self.web_ready = true;
                     let tx = self.sender.clone();
                     thread::spawn(move || { let _ = tx.send(Event::ReportInbox(crate::stock_codex::report_inbox_live())); });
+                    if !self.smoke {
+                        let tx = self.sender.clone();
+                        thread::spawn(move || {
+                            if let Some((version, page)) = crate::update_check::check() { let _ = tx.send(Event::UpdateAvailable(version, page)); }
+                        });
+                    }
+                    self.refresh_usage();
                     if let Some(web) = &self.web { web.invalidate(); }
                     if self.smoke {
                         self.web_render(hwnd);
@@ -1674,7 +1856,12 @@ Publisher
                         self.status(hwnd, &error);
                     }
                 }
-                Theme(theme) => if valid_theme(&theme) { save_theme(&theme); self.theme = theme; },
+                Theme(theme) => if valid_theme(&theme) {
+                    let owner = self.device.as_ref().filter(|device| device.active() && self.verified)
+                        .map(|device| format!("{}-{}", device.role().name(), device.seat()));
+                    save_theme(owner.as_deref(), &theme);
+                    match owner { Some(owner) => *self.account_look.borrow_mut() = Some((owner, theme)), None => self.theme = theme }
+                },
                 _ if self.busy => {}
                 SignIn(remember) => {
                     unsafe { SendMessageW(ctrl(hwnd, ID_REMEMBER), 0xf1, remember as usize, 0); }
@@ -1717,7 +1904,59 @@ Publisher
                 OpenChat(id) => self.open_saved_chat(&id),
                 ForgetChat(id) if !self.ask.running => self.forget_chat(&id),
                 OpenCodeSession(id) => self.open_saved_code(hwnd, &id),
-                ChatClear if !self.ask.running => self.ask = AskChat { turn: self.ask.turn + 1, consented: self.ask.consented, ..AskChat::default() },
+                ChatClear if !self.ask.running => self.ask = AskChat { turn: self.ask.turn + 1, consented: self.ask.consented,
+                    model: self.ask.model.clone(), ..AskChat::default() },
+                ChatModel(alias) => {
+                    self.ask.model = (!alias.is_empty() && self.hosted_models.contains(&alias)).then_some(alias);
+                    let name = self.ask.model.as_deref().map_or_else(|| "the default TTA model".to_owned(), crate::hosted_chat::label);
+                    self.status(hwnd, &format!("Chat now uses {name}."));
+                }
+                ChatStop if self.ask.running => {
+                    // Later events for this turn are ignored; what arrived so far is kept.
+                    self.ask.turn += 1;
+                    self.ask.running = false;
+                    let answer = std::mem::take(&mut self.ask.partial);
+                    self.ask.messages.push((false, if answer.trim().is_empty() { "\u{26a0} You stopped this answer.".into() }
+                        else { format!("{answer}\n\n*(Stopped.)*") }));
+                    self.save_chat(hwnd);
+                }
+                ChatRetry if !self.ask.running => {
+                    if let Some(at) = self.ask.messages.iter().rposition(|(mine, _)| *mine) {
+                        let (_, question) = self.ask.messages[at].clone();
+                        self.ask.messages.truncate(at);
+                        self.ask_prompt(hwnd, question);
+                    }
+                }
+                ChatEdit if !self.ask.running => {
+                    // The page has already put the question back in the box.
+                    if let Some(at) = self.ask.messages.iter().rposition(|(mine, _)| *mine) {
+                        self.ask.messages.truncate(at);
+                        self.save_chat(hwnd);
+                    }
+                }
+                ChatAttach if !self.ask.running => self.attach_to_chat(hwnd),
+                ChatDetach(index) if index < self.ask.files.len() => { self.ask.files.remove(index); }
+                CodeStop if self.codex_open => {
+                    crate::stock_codex::stop_code();
+                    self.status(hwnd, "Stopping the assistant…");
+                }
+                CodeAttach if !self.codex_open => self.attach_to_code(hwnd),
+                UndoChanges if !self.codex_open => {
+                    if let Some(snapshot) = &self.code_snapshot {
+                        match snapshot.undo() {
+                            Ok(count) => {
+                                self.code_changes.clear();
+                                self.status(hwnd, &format!("Undone: {count} file{} put back as before the last request.", if count == 1 { "" } else { "s" }));
+                            }
+                            Err(error) => self.status(hwnd, &error),
+                        }
+                    }
+                }
+                ClearChanges => self.code_changes.clear(),
+                OpenUpdate => {
+                    let page = self.update.as_ref().map_or(crate::update_check::RELEASE_PAGE.to_owned(), |(_, page)| page.clone());
+                    let _ = std::process::Command::new("explorer.exe").arg(page).spawn();
+                }
                 OpenFolder => self.open_project_folder(hwnd),
                 OpenPage(page) => self.open_page(hwnd, &page),
                 RunSelfTest => self.run_self_test(hwnd),
@@ -1775,6 +2014,33 @@ Publisher
                         Err(error) => self.status(hwnd, &error),
                     }
                 }
+                RunProject => self.run_project(hwnd),
+                CloneRepo(link) if !self.project_busy && !self.codex_open => match self.selected_project(hwnd) {
+                    Some(project) => {
+                        self.project_busy = true;
+                        self.status(hwnd, "Downloading the project from GitHub…");
+                        let tx = self.sender.clone();
+                        thread::spawn(move || {
+                            let result = crate::projects::clone_github(&link, |_| {}).map(|path| (path, "github"));
+                            let _ = tx.send(Event::ProjectReady(project.id, result));
+                        });
+                        self.web_render(hwnd);
+                    }
+                    None => self.status(hwnd, "Choose an approved coding workspace first."),
+                },
+                OpenRecent(path) if !self.codex_open => {
+                    let known = crate::projects::recent().iter().any(|row| row["path"] == path.as_str());
+                    match self.selected_project(hwnd) {
+                        Some(project) if known => {
+                            let folder = PathBuf::from(&path);
+                            crate::projects::remember(&folder, "recent");
+                            self.set_folder(hwnd, &project.id, folder);
+                            self.status(hwnd, &format!("Opened {path}."));
+                            self.web_render(hwnd);
+                        }
+                        _ => self.status(hwnd, "That project is no longer on this PC."),
+                    }
+                }
                 OpenDiagnostics => match crate::diagnostics::folder() {
                     Some(folder) if std::process::Command::new("explorer.exe").arg(&folder).spawn().is_ok() => {}
                     _ => self.status(hwnd, "Windows could not open the diagnostics folder."),
@@ -1817,6 +2083,60 @@ Publisher
         self.web_render(hwnd);
     }
 
+    fn cached_account_theme(&self, device: &NativeDevice) -> String {
+        let owner = format!("{}-{}", device.role().name(), device.seat());
+        let mut cache = self.account_look.borrow_mut();
+        if let Some((cached, theme)) = cache.as_ref() { if *cached == owner { return theme.clone(); } }
+        let theme = account_theme(&owner, device.role() == identity::Role::Student);
+        *cache = Some((owner, theme.clone()));
+        theme
+    }
+
+    /// Asks the TTA server for this account's allowance, in the background.
+    fn refresh_usage(&self) {
+        let Some(device) = self.device.clone().filter(|device| device.active()) else { return };
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            if let Ok(value) = device.request("usage", None, None) { let _ = tx.send(Event::Usage(value)); }
+        });
+    }
+
+    /// Run: opens a web page, or starts a Node or Python project in its own console window.
+    fn run_project(&mut self, hwnd: Handle) {
+        let Some(folder) = self.code_folder(hwnd).filter(|folder| folder.is_dir()) else {
+            self.status(hwnd, "Open a project first.");
+            return;
+        };
+        match crate::projects::run_plan(&folder) {
+            Err(message) => self.status(hwnd, &message),
+            Ok(crate::projects::RunPlan::Page(page)) => {
+                let _ = std::process::Command::new("explorer.exe").arg(&page).spawn();
+                self.status(hwnd, &format!("Opened {} in your browser.", page.display()));
+            }
+            Ok(crate::projects::RunPlan::Console { what, tool, command }) => {
+                if !crate::projects::tool_installed(tool) {
+                    let (name, url) = if tool == "node" { ("Node.js", "https://nodejs.org/en/download") }
+                        else { ("Python", "https://www.python.org/downloads/windows/") };
+                    if ask(hwnd, "Needs another program", &format!("To run {what}, this PC needs {name}, which isn't installed.\n\nOpen the official {name} download page? After installing it, close and reopen the portal, then choose Run again."), 0x24) == 6 {
+                        let _ = browser(url);
+                    }
+                    return;
+                }
+                if ask(hwnd, "Run this project?", &format!("Run {what}?\n\nThis runs the project's own commands on this PC in a new window:\n{command}\n\nOnly run projects you trust. Close that window to stop it."), 0x24) != 6 {
+                    return;
+                }
+                use std::os::windows::process::CommandExt;
+                let started = std::process::Command::new("cmd.exe")
+                    .raw_arg(format!("/k title TTA project & cd /d \"{}\" & {command}", folder.display()))
+                    .creation_flags(0x0000_0010)
+                    .spawn();
+                crate::diagnostics::log(&format!("Run project: {what} in {} ({})", folder.display(), if started.is_ok() { "started" } else { "failed" }));
+                self.status(hwnd, if started.is_ok() { "The project is starting in a new window. If it shows a web address, open it in your browser." }
+                    else { "Windows could not start the project." });
+            }
+        }
+    }
+
     fn choose_folder(&mut self, hwnd: Handle) {
         let Some(project) = self.selected_project(hwnd) else {
             self.status(hwnd, "Choose an approved coding workspace first.");
@@ -1825,9 +2145,24 @@ Publisher
         if let Some(folder) = pick_folder(hwnd) {
             let home = std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()).map(PathBuf::from);
             if home.is_some_and(|home| folder.starts_with(home)) {
-                self.status(hwnd, "Codex keeps your user folder private, so it cannot use Documents, Desktop or OneDrive. Choose a folder such as C:\\TTA Projects.");
+                let target = crate::projects::projects_root();
+                let question = format!("The coding assistant can't work inside your Windows user folder (Documents, Desktop, Downloads or OneDrive).\n\nCopy \"{}\" to {} and work on the copy? The original stays as it is.",
+                    folder.display(), target.display());
+                if ask(hwnd, "Copy this project?", &question, 0x24) != 6 {
+                    self.status(hwnd, "Nothing was copied. Choose a folder outside your user folder, such as C:\\TTA Projects.");
+                    return;
+                }
+                self.project_busy = true;
+                self.status(hwnd, &format!("Copying the project to {}…", target.display()));
+                let tx = self.sender.clone();
+                let id = project.id.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(Event::ProjectReady(id, crate::projects::copy_project(&folder).map(|path| (path, "copy"))));
+                });
+                self.web_render(hwnd);
                 return;
             }
+            crate::projects::remember(&folder, "folder");
             self.set_folder(hwnd, &project.id, folder);
             self.status(hwnd, "Project folder saved. Files stay on this PC.");
             self.redraw(hwnd);
@@ -1843,7 +2178,8 @@ Publisher
                 _ => {}
             }
             if !matches!(&event, Event::Finished(_, true) | Event::SetupPhase(..) | Event::SetupDone(..) | Event::ModelOptions(..) | Event::CodexFinished(..)
-                | Event::ChatDelta(..) | Event::ChatFinished(..) | Event::SelfTestProgress(..) | Event::SelfTestDone(..) | Event::ReportInbox(..) | Event::ReportSent(..) | Event::OwnKeySaved(..)) {
+                | Event::ChatDelta(..) | Event::ChatFinished(..) | Event::SelfTestProgress(..) | Event::SelfTestDone(..) | Event::ReportInbox(..) | Event::ReportSent(..) | Event::OwnKeySaved(..) | Event::ProjectReady(..) | Event::Usage(..)
+                | Event::CodeSnapshot(..) | Event::UpdateAvailable(..)) {
                 self.busy = false;
             }
             match event {
@@ -1887,6 +2223,7 @@ Publisher
                     self.status(hwnd, &error);
                 }
                 Event::SignedOut(Ok(())) => {
+                    crate::stock_codex::forget_shared_sessions();
                     self.device = None;
                     self.profile = None;
                     self.library = None;
@@ -1948,8 +2285,12 @@ Publisher
                         crate::onboarding_ui::append_coding_event(&mut chat.output, event);
                     }
                 }
+                Event::CodeSnapshot(snapshot) => self.code_snapshot = Some(snapshot),
+                Event::UpdateAvailable(version, page) => { self.update = Some((version, page)); self.web_render(hwnd); }
                 Event::CodexFinished(result) => {
                     self.codex_open = false;
+                    self.code_changes = self.code_snapshot.as_ref().map(|snapshot| snapshot.changes()).unwrap_or_default();
+                    self.refresh_usage();
                     if let Some(chat) = &mut self.codex_chat {
                         match result {
                             Ok(session) => {
@@ -1979,6 +2320,20 @@ Publisher
                     self.web_render(hwnd);
                 }
                 Event::OwnKeySaved(_, Err(error)) => { self.status(hwnd, &error); self.web_render(hwnd); }
+                Event::Usage(value) => { self.usage = Some(value); self.web_render(hwnd); }
+                Event::ProjectReady(project, result) => {
+                    self.project_busy = false;
+                    match result {
+                        Ok((folder, source)) => {
+                            crate::projects::remember(&folder, source);
+                            self.set_folder(hwnd, &project, folder.clone());
+                            self.status(hwnd, &format!("{} is ready in {}. Ask the assistant what to do with it.",
+                                if source == "github" { "The GitHub project" } else { "The copy" }, folder.display()));
+                        }
+                        Err(error) => self.status(hwnd, &error),
+                    }
+                    self.web_render(hwnd);
+                }
                 Event::SelfTestDone(summary, report) => {
                     self.self_testing = false;
                     self.status(hwnd, &summary);
@@ -1988,6 +2343,7 @@ Publisher
                 }
                 Event::ChatFinished(turn, result) if turn == self.ask.turn => {
                     self.ask.running = false;
+                    self.refresh_usage();
                     let answer = std::mem::take(&mut self.ask.partial);
                     if !answer.trim().is_empty() { self.ask.messages.push((false, answer)); }
                     if let Err(error) = result {
@@ -2502,7 +2858,7 @@ unsafe extern "system" fn window_proc(hwnd: Handle, msg: u32, w: usize, l: isize
                         ID_CODEX_SEND => {
                             let prompt = control_text(hwnd, ID_CODEX_PROMPT);
                             if prompt.trim().len() > crate::onboarding_ui::MAX_PROMPT_BYTES {
-                                model.status(hwnd, "Use a shorter prompt, up to 900 bytes.");
+                                model.status(hwnd, "Use a shorter prompt, up to 8,000 characters.");
                             } else {
                                 model.coding_prompt(hwnd, prompt);
                                 if model.codex_open { label(hwnd, ID_CODEX_PROMPT, ""); }

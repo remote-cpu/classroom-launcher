@@ -1,6 +1,6 @@
 use crate::{components::Progress, stock_codex::CodingEvent};
 
-pub(crate) const MAX_PROMPT_BYTES: usize = 900;
+pub(crate) const MAX_PROMPT_BYTES: usize = 8000;
 
 pub(crate) fn component_progress(step: Progress) -> String {
     match step {

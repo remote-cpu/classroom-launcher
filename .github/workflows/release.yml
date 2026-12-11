@@ -155,9 +155,11 @@ jobs:
           test "${#archives[@]}" = 1
           python3 ci/package.py check-macos --archive "${archives[0]}" --smoke
 
+  # Publishes as soon as the Windows builds pass. The Mac build runs alongside; when GitHub has
+  # no Mac runner free, the release goes out for Windows and the Mac download follows later.
   publish:
     if: github.event_name != 'pull_request'
-    needs: [source, windows, macos, macos-intel]
+    needs: [source, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

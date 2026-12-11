@@ -40,6 +40,15 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(hashes.pop(sums.name), publish.digest(sums))
         self.assertEqual(dict(line.split()[::-1] for line in sums.read_text().splitlines()), hashes)
 
+    def test_release_without_the_optional_mac_download(self):
+        (self.dist / "TTA-Classroom-0.1.1-macos-universal.zip").unlink()
+        hashes = publish.verify_archives(self.dist, TAG)
+        self.assertNotIn("TTA-Classroom-0.1.1-macos-universal.zip", hashes)
+        (self.dist / "TTA-Classroom-0.1.1-windows-arm64.zip").unlink()
+        (self.dist / "SHA256SUMS.txt").unlink()
+        with self.assertRaisesRegex(ValueError, "Unexpected downloads"):
+            publish.verify_archives(self.dist, TAG)
+
     def test_wrong_asset_sets_are_denied(self):
         root = self.dist / "TTA-Classroom-0.1.1-windows-x64.zip"
         root.rename(self.dist / "unexpected.zip")

@@ -1301,10 +1301,11 @@ pub fn open_program(app: &Listing, path: &Path) -> Result<(), String> {
 pub fn check_coding_editor(path: &Path) -> Result<(), String> {
     if pinned_file(path, OPENCODE_DESKTOP_SHAS).is_ok()
         || installed_version(path).as_deref().and_then(parse_version)
-            .is_some_and(|version| matches!(version, [2, 4, 5, 0] | [2, 4, 6, 0])) {
+            // 2.4.5 and later 2.x releases: the private profile and bridge use the same config.
+            .is_some_and(|version| version[0] == 2 && (version[1], version[2]) >= (4, 5)) {
         Ok(())
     } else {
-        Err("The coding workspace supports OpenCode Desktop 2.4.5 or 2.4.6. Open starts other verified installed versions without the coding workspace.".into())
+        Err("The coding workspace needs OpenCode Desktop 2.4.5 or a later 2.x version. Open starts other verified installed versions without the coding workspace.".into())
     }
 }
 
