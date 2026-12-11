@@ -139,10 +139,18 @@ struct Screen {
     detail_container: usize,
     result_label: usize,
     refresh_button: usize,
-    project_controls: [usize; 6],
+    project_controls: [usize; 5],
     codex_button: usize,
     codex_caption: usize,
     codex_access: stock_codex::Access,
+    codex_chat: Option<CodexChat>,
+    setup_bar: usize,
+    setup_count: usize,
+    setup_checklist: [usize; 2],
+    install_codex: usize,
+    setup_next: usize,
+    has_project: bool,
+    components_ready: bool,
     visible: Vec<usize>,
     active_app: Option<usize>,
     query: String,
@@ -173,6 +181,28 @@ const LIBRARY_TAB: isize = 15;
 const ADD_LIBRARY: isize = 17;
 const OPEN_CODEX: isize = 18;
 const OPEN_CODE_FALLBACK: isize = 19;
+const INSTALL_CODEX: isize = 20;
+const SEND_CODEX: isize = 21;
+const CLOSE_CODEX: isize = 22;
+
+struct CodexChat {
+    window: usize,
+    output: usize,
+    prompt: usize,
+    send: usize,
+    project: SelectedProject,
+    session: Option<String>,
+    transcript: String,
+}
+
+impl Drop for CodexChat {
+    fn drop(&mut self) {
+        unsafe {
+            send!(self.window as Obj, "orderOut:", (std::ptr::null_mut()): Obj => ());
+            send!(self.window as Obj, "release" => ());
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -184,6 +214,7 @@ struct AccountLabels {
     name: String,
     details: String,
     codex_access: stock_codex::Access,
+    has_project: bool,
 }
 
 #[derive(Clone)]
@@ -296,8 +327,10 @@ fn line(value: &str) {
 fn account_changed(value: Option<AccountLabels>) {
     screen(|view| unsafe {
         view.signed_in = value.is_some();
+        view.has_project = value.as_ref().is_some_and(|labels| labels.has_project);
         if value.is_none() {
             view.selected = None;
+            view.codex_chat = None;
             view.active_app = None;
             view.section = Section::Store;
             view.rows.clear();
@@ -322,10 +355,13 @@ fn account_changed(value: Option<AccountLabels>) {
             hide(control, !view.signed_in);
         }
         view.codex_access = value.as_ref().map_or(stock_codex::Access::SignedOut, |labels| labels.codex_access);
-        let codex_ready = view.codex_access == stock_codex::Access::Ready;
-        style_button(view.codex_button as Obj, if codex_ready { "Open Codex…" } else { "Codex access" }, codex_ready);
-        send!(view.codex_caption as Obj, "setStringValue:",
-              (string(if codex_ready { "Authorized Codex profile" } else { "Codex unavailable on this account" })): Obj => ());
+        update_setup(view);
+        let caption = match view.codex_access {
+            stock_codex::Access::Ready => "Use an approved workspace",
+            stock_codex::Access::SharedDevice => "Use OpenCode on a shared Mac",
+            _ => "Codex unavailable on this account",
+        };
+        send!(view.codex_caption as Obj, "setStringValue:", (string(caption)): Obj => ());
         draw_catalogue(view);
         let name = value.as_ref().map_or("Signed out", |labels| labels.name.as_str());
         let details = value.as_ref().map_or("", |labels| labels.details.as_str());
@@ -346,7 +382,14 @@ fn labelled(device: &identity::NativeDevice) -> AccountLabels {
         Some(student_id) if device.role() == identity::Role::Student => format!("Student ID {student_id}"),
         _ => format!("{role} · {}", if device.remembered() { "Private Mac" } else { "Shared session" }),
     };
-    AccountLabels { name: name.into(), details, codex_access: stock_codex::device_access(Some(device)) }
+    let has_project = coding::projects(device).is_ok_and(|projects| projects.iter().any(|project| {
+        ["read", "write", "infer"].iter().all(|permission| project.permissions.contains(*permission))
+    }));
+    let scope = match stock_codex::device_access(Some(device)) {
+        stock_codex::Access::NoWindowsProfile => stock_codex::Access::Ready,
+        access => access,
+    };
+    AccountLabels { name: name.into(), details, codex_access: scope, has_project }
 }
 
 fn begin(status: &str, task: impl FnOnce() + Send + 'static) {
@@ -497,7 +540,8 @@ fn load_catalogue(account: Option<&identity::NativeDevice>) -> Result<Vec<librar
 fn render_rows(rows: Vec<library::Listing>, installations: std::collections::HashMap<String, library::AppStatus>) {
     screen(|view| unsafe {
         let previous = view.active_app.and_then(|index| view.rows.get(index)).map(|app| &app.id);
-        view.active_app = previous.and_then(|id| rows.iter().position(|app| &app.id == id));
+        view.active_app = previous.and_then(|id| rows.iter().position(|app| &app.id == id))
+            .or_else(|| rows.iter().position(|app| app.id == "codex"));
         view.rows = rows;
         view.installations = installations;
         refresh_bundle_icons(view);
@@ -1160,6 +1204,49 @@ fn checked_editor(executable: &Path) -> Result<PathBuf, String> {
     Ok(executable.join("Contents/MacOS/OpenCode"))
 }
 
+fn update_setup(view: &Screen) {
+    let steps = [view.signed_in, view.components_ready, view.has_project, view.selected.is_some(), view.codex_chat.is_some()];
+    let count = steps.iter().filter(|step| **step).count();
+    unsafe {
+        let codex_ready = view.codex_access == stock_codex::Access::Ready;
+        style_button(view.codex_button as Obj, if codex_ready { "Open Codex with TTA AI" } else { "Codex access" },
+            codex_ready && view.components_ready);
+        style_button(view.install_codex as Obj, "Install / update Codex CLI", view.signed_in && !view.components_ready);
+        let short = ["Google", "Codex CLI", "Workspace", "Folder", "Chat"];
+        let check = |index: usize| format!("{} {}", if steps[index] { "✓" } else { "○" }, short[index]);
+        for (control, value) in view.setup_checklist.iter().zip([
+            format!("{}   {}", check(0), check(1)),
+            format!("{}   {}   {}", check(2), check(3), check(4)),
+        ]) {
+            send!(*control as Obj, "setStringValue:", (string(&value)): Obj => ());
+        }
+        send!(view.setup_bar as Obj, "setDoubleValue:", (count as f64): f64 => ());
+        send!(view.setup_count as Obj, "setStringValue:", (string(&format!("{count} of 5 steps complete"))): Obj => ());
+        let next = crate::onboarding_ui::setup_next(steps);
+        send!(view.setup_next as Obj, "setStringValue:", (string(next)): Obj => ());
+    }
+}
+
+fn install_codex() {
+    begin("Checking Codex CLI requirements…", || {
+        let progress = |step| {
+            let update = crate::onboarding_ui::component_progress(step);
+            post(move || line(&update));
+        };
+        let result = crate::components::install_codex_cli(progress);
+        post(move || {
+            screen(|view| {
+                view.components_ready = crate::components::codex_cli_available();
+                update_setup(view);
+            });
+            match result {
+                Ok(_) => line("Codex CLI is ready."),
+                Err(error) => line(&format!("{error} Choose Install / update Codex CLI to retry.")),
+            }
+        });
+    });
+}
+
 fn open_codex() {
     let device = ACCOUNT.lock().ok().and_then(|slot| slot.clone());
     let access = stock_codex::device_access(device.as_deref());
@@ -1168,52 +1255,168 @@ fn open_codex() {
         return;
     }
     let Some(device) = device else { return; };
-    let profile = match stock_codex::Profile::discover() {
-        Ok(profile) => profile,
-        Err(error) => { line(&error); return; }
-    };
-    let Some(folder) = choose_location("Open local project in Codex", true, None) else {
-        line("No local project folder was selected.");
+    if !crate::components::codex_cli_available() {
+        line("Codex CLI setup is incomplete. Choose Install / update Codex CLI.");
         return;
-    };
-    let folder = match profile.folder(&folder) {
-        Ok(folder) => folder,
-        Err(error) => { line(&error); return; }
-    };
-    begin("Checking the authorized Codex profile…", move || {
-        let result = profile.launch(&device, &folder);
+    }
+    if screen(|view| {
+        if let Some(chat) = &view.codex_chat {
+            unsafe { send!(chat.window as Obj, "makeKeyAndOrderFront:", (std::ptr::null_mut()): Obj => ()); }
+            true
+        } else { false }
+    }) == Some(true) { return; }
+    begin("Checking approved coding workspaces…", move || {
+        let projects = coding::projects(&device);
         post(move || {
-            let still_current = ACCOUNT.lock().ok().and_then(|slot| slot.clone())
-                .is_some_and(|current| Arc::ptr_eq(&current, &device) && current.active());
-            if !still_current { return; }
-            match result {
-                Ok(stock_codex::Launch::Opened) => line("Started the authorized Codex profile with your selected project folder."),
-                Ok(stock_codex::Launch::AlreadyOpen(pid)) => {
-                    let help = format!("Your authorized Codex window is already open. In that window, choose File → Open Folder and select:
-
-{}", folder.display());
-                    if confirm("Open the folder in Codex", &help, "Switch to authorized Codex")
-                        && !(profile.still_scoped_window(pid) && focus_stock_codex(pid)) {
-                        line("The scoped Codex window could not be identified. Reopen Classroom and try again.");
-                    } else {
-                        line("Choose File → Open Folder in the authorized Codex window.");
-                    }
-                }
-                Err(error) => line(&error),
+            let projects = match projects {
+                Ok(projects) => projects.into_iter().filter(|project| {
+                    ["read", "write", "infer"].iter().all(|permission| project.permissions.contains(*permission))
+                }).collect::<Vec<_>>(),
+                Err(error) => { line(&error); return; }
+            };
+            screen(|view| { view.has_project = !projects.is_empty(); update_setup(view); });
+            if projects.is_empty() {
+                line("No approved coding workspace is assigned. Ask your pilot administrator and try again.");
+                return;
             }
+            let names = projects.iter().map(|project| project.id.clone()).collect::<Vec<_>>();
+            let Some(project) = (unsafe { choose_index(&names) }).and_then(|index| projects.get(index)) else { return; };
+            let saved = coding::remembered_folder(&device, &project.id).ok().flatten();
+            let Some(folder) = choose_location("Use this local workspace folder", true, saved.as_deref()) else { return; };
+            let disclosure = match device.role() {
+                identity::Role::Staff => "Allow the scoped TTA gateway to send your prompts and relevant tool output to hosted Claude for this session? Files stay in your local folder until you explicitly stage them.",
+                identity::Role::Student => "Student Auto uses TTA’s private model. If DeepSeek is already approved for your account and you opted in for this project, Auto can send your new request to DeepSeek. Earlier chat and tool results stay on the private route. Stage files separately when you choose.",
+            };
+            if !confirm("Open Codex with TTA AI", disclosure, "Open coding window") { return; }
+            let selection = SelectedProject {
+                role: device.role(), seat: device.seat().into(), id: project.id.clone(), folder,
+            };
+            screen(|view| unsafe {
+                view.selected = Some(selection.clone());
+                open_codex_panel(view, selection, true);
+                update_setup(view);
+            });
+            line("Classroom checks model access when you send.");
         });
     });
 }
 
-fn focus_stock_codex(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else { return false; };
-    unsafe {
-        let app = send!(class("NSRunningApplication\0"), "runningApplicationWithProcessIdentifier:", (pid): i32 => Obj);
-        if app.is_null() { return false; }
-        let identifier = send!(app, "bundleIdentifier" => Obj);
-        let correct = send!(identifier, "isEqualToString:", (string("com.openai.codex")): Obj => bool);
-        correct && send!(app, "activateWithOptions:", (3): usize => bool)
+unsafe fn open_codex_panel(view: &mut Screen, project: SelectedProject, visible: bool) {
+    let window = send!(class("NSWindow\0"), "alloc" => Obj);
+    let window = send!(window, "initWithContentRect:styleMask:backing:defer:",
+        (rect(0.0, 0.0, 650.0, 500.0)): Rect, (3): usize, (2): usize, (false): bool => Obj);
+    send!(window, "setReleasedWhenClosed:", (false): bool => ());
+    send!(window, "setTitle:", (string("Codex with TTA AI")): Obj => ());
+    send!(window, "center" => ());
+    let content = send!(window, "contentView" => Obj);
+    send!(window, "setBackgroundColor:", (color(CANVAS)): Obj => ());
+    send!(content, "setWantsLayer:", (true): bool => ());
+    let layer = send!(content, "layer" => Obj);
+    send!(layer, "setBackgroundColor:", (send!(color(CANVAS), "CGColor" => Obj)): Obj => ());
+    let app_title = match project.role {
+        identity::Role::Staff => "Codex in Classroom · Staff",
+        identity::Role::Student => "Codex in Classroom · Student",
+    };
+    text(content, app_title, rect(18.0, 465.0, 614.0, 24.0), 15.0, true);
+    let info = text(content, &format!("{}  ·  {}", project.id, project.folder.display()),
+        rect(18.0, 444.0, 614.0, 20.0), 12.0, false);
+    send!(info, "setToolTip:", (string(&project.folder.display().to_string())): Obj => ());
+    let scroll = send!(class("NSScrollView\0"), "alloc" => Obj);
+    let scroll = send!(scroll, "initWithFrame:", (rect(18.0, 108.0, 614.0, 335.0)): Rect => Obj);
+    send!(scroll, "setHasVerticalScroller:", (true): bool => ());
+    send!(scroll, "setBorderType:", (1): usize => ());
+    let output = send!(class("NSTextView\0"), "alloc" => Obj);
+    let output = send!(output, "initWithFrame:", (rect(0.0, 0.0, 594.0, 335.0)): Rect => Obj);
+    send!(output, "setEditable:", (false): bool => ());
+    send!(output, "setVerticallyResizable:", (true): bool => ());
+    send!(scroll, "setDocumentView:", (output): Obj => ());
+    add(content, scroll);
+    send!(output, "release" => ());
+    send!(scroll, "release" => ());
+    let prompt = send!(class("NSTextField\0"), "alloc" => Obj);
+    let prompt = send!(prompt, "initWithFrame:", (rect(18.0, 61.0, 614.0, 33.0)): Rect => Obj);
+    send!(prompt, "setPlaceholderString:", (string("Ask Codex to edit or test your project")): Obj => ());
+    add(content, prompt);
+    send!(prompt, "release" => ());
+    let send_button = primary(content, view.target as Obj, "Send", SEND_CODEX, rect(528.0, 17.0, 104.0, 35.0));
+    button(content, view.target as Obj, "Back to Classroom", CLOSE_CODEX, rect(18.0, 17.0, 150.0, 35.0));
+    if visible {
+        send!(window, "makeKeyAndOrderFront:", (std::ptr::null_mut()): Obj => ());
+        send!(window, "makeFirstResponder:", (prompt): Obj => bool);
     }
+    view.codex_chat = Some(CodexChat {
+        window: window as usize, output: output as usize, prompt: prompt as usize,
+        send: send_button as usize, project, session: None, transcript: String::new(),
+    });
+}
+
+fn show_coding_event(event: stock_codex::CodingEvent) {
+    screen(|view| {
+        if let Some(chat) = &mut view.codex_chat {
+            crate::onboarding_ui::append_coding_event(&mut chat.transcript, event);
+            render_coding_log(chat);
+        }
+    });
+}
+
+fn render_coding_log(chat: &CodexChat) {
+    unsafe {
+        send!(chat.output as Obj, "setString:", (string(&chat.transcript)): Obj => ());
+        send!(chat.output as Obj, "scrollToEndOfDocument:", (std::ptr::null_mut()): Obj => ());
+    }
+}
+
+fn send_coding_prompt() {
+    let Some(device) = ACCOUNT.lock().ok().and_then(|slot| slot.clone()).filter(|device| device.active()) else { return; };
+    let Some((project, session, prompt)) = screen(|view| {
+        let chat = view.codex_chat.as_mut()?;
+        if !chat.project.matches(&device) { return None; }
+        let prompt = unsafe {
+            let field = send!(chat.prompt as Obj, "stringValue" => Obj);
+            let bytes = send!(field, "UTF8String" => *const c_char);
+            if bytes.is_null() { return None; }
+            std::ffi::CStr::from_ptr(bytes).to_string_lossy().trim().to_owned()
+        };
+        if prompt.is_empty() { return None; }
+        if prompt.len() > crate::onboarding_ui::MAX_PROMPT_BYTES {
+            crate::onboarding_ui::append(&mut chat.transcript, "Use a shorter prompt, up to 8,000 characters.");
+            render_coding_log(chat);
+            return None;
+        }
+        crate::onboarding_ui::append(&mut chat.transcript, &format!("You: {prompt}"));
+        unsafe {
+            send!(chat.prompt as Obj, "setStringValue:", (string("")): Obj => ());
+            send!(chat.prompt as Obj, "setEnabled:", (false): bool => ());
+            send!(chat.send as Obj, "setEnabled:", (false): bool => ());
+        }
+        render_coding_log(chat);
+        Some((chat.project.clone(), chat.session.clone(), prompt))
+    }).flatten() else { return; };
+    begin("Codex is working in your selected local folder…", move || {
+        let result = stock_codex::run_turn(
+            &device, &project.id, &project.folder, &prompt, session.as_deref(),
+            device.role() == identity::Role::Staff,
+            |event| post(move || show_coding_event(event)),
+        );
+        post(move || {
+            screen(|view| {
+                let Some(chat) = &mut view.codex_chat else { return; };
+                match result {
+                    Ok(session) => chat.session = Some(session),
+                    Err(error) => {
+                        crate::onboarding_ui::append(&mut chat.transcript, &error);
+                        unsafe { send!(chat.prompt as Obj, "setStringValue:", (string(&prompt)): Obj => ()); }
+                    }
+                }
+                render_coding_log(chat);
+                unsafe {
+                    send!(chat.prompt as Obj, "setEnabled:", (true): bool => ());
+                    send!(chat.send as Obj, "setEnabled:", (true): bool => ());
+                }
+            });
+            line("Codex turn ended. Project files remain in your local folder.");
+        });
+    });
 }
 
 fn open_workspace() {
@@ -1315,6 +1518,13 @@ extern "C" fn action(_: Obj, _: Sel, sender: Obj) {
         STAGE => stage(),
         WORKSPACE => open_workspace(),
         OPEN_CODEX => open_codex(),
+        INSTALL_CODEX => install_codex(),
+        SEND_CODEX => send_coding_prompt(),
+        CLOSE_CODEX => { screen(|view| {
+            if let Some(chat) = &view.codex_chat {
+                unsafe { send!(chat.window as Obj, "orderOut:", (std::ptr::null_mut()): Obj => ()); }
+            }
+        }); }
         STORE_TAB => choose_section(Section::Store),
         LIBRARY_TAB => choose_section(Section::Library),
         ADD_LIBRARY => {
@@ -1504,13 +1714,26 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
     let sign_out = resizing(button(side, target, "Sign out / switch account", SIGN_OUT,
                                   rect(15.0, 428.0, 199.0, 36.0)), 8);
     hide(sign_out as usize, true);
-    let project_label = resizing(label(side, "CODING", rect(20.0, 365.0, 183.0, 17.0), 11.0, true, BLUE), 8);
-    let codex_button = resizing(button(side, target, "Codex access", OPEN_CODEX, rect(16.0, 319.0, 195.0, 34.0)), 8);
-    let codex_caption = resizing(label(side, "", rect(20.0, 290.0, 200.0, 23.0), 11.5, false, MUTED), 8);
+    resizing(label(side, "CODEX IN CLASSROOM", rect(20.0, 365.0, 183.0, 17.0), 11.0, true, BLUE), 8);
+    let codex_button = resizing(button(side, target, "Codex access", OPEN_CODEX, rect(16.0, 319.0, 198.0, 34.0)), 8);
+    let codex_caption = resizing(label(side, "", rect(20.0, 301.0, 200.0, 17.0), 11.5, false, MUTED), 8);
+    let setup_bar = send!(class("NSProgressIndicator\0"), "alloc" => Obj);
+    let setup_bar = send!(setup_bar, "initWithFrame:", (rect(20.0, 282.0, 187.0, 14.0)): Rect => Obj);
+    send!(setup_bar, "setIndeterminate:", (false): bool => ());
+    send!(setup_bar, "setMaxValue:", (5.0): f64 => ());
+    add(side, setup_bar);
+    resizing(setup_bar, 8);
+    send!(setup_bar, "release" => ());
+    let setup_checklist = [265.0, 249.0].map(|y| {
+        resizing(label(side, "", rect(20.0, y, 192.0, 15.0), 10.5, false, MUTED), 8) as usize
+    });
+    let setup_count = resizing(label(side, "0 of 5 steps complete", rect(20.0, 231.0, 187.0, 17.0), 11.5, true, INK), 8);
+    let setup_next = resizing(label(side, "Continue with Google", rect(20.0, 214.0, 187.0, 17.0), 11.0, false, MUTED), 8);
     let fallback_button = resizing(button(side, target, "OpenCode workspace…", OPEN_CODE_FALLBACK,
-                                          rect(16.0, 253.0, 195.0, 34.0)), 8);
-    let project_button = resizing(button(side, target, "Open pilot workspace", WORKSPACE, rect(16.0, 213.0, 195.0, 34.0)), 8);
-    let stage_button = resizing(button(side, target, "Review VPS staging", STAGE, rect(16.0, 174.0, 195.0, 34.0)), 8);
+                                          rect(16.0, 142.0, 195.0, 32.0)), 8);
+    let project_button = resizing(button(side, target, "Open pilot workspace", WORKSPACE, rect(16.0, 74.0, 195.0, 32.0)), 8);
+    let stage_button = resizing(button(side, target, "Review VPS staging", STAGE, rect(16.0, 108.0, 195.0, 32.0)), 8);
+    let install_codex = resizing(button(side, target, "Install / update Codex CLI", INSTALL_CODEX, rect(16.0, 178.0, 195.0, 32.0)), 8);
     label(side, &format!("Classroom {}", crate::VERSION), rect(20.0, 56.0, 180.0, 19.0), 12.0, false, MUTED);
     button(side, target, "Setup help", HELP, rect(16.0, 18.0, 95.0, 31.0));
     button(side, target, "What’s new", ABOUT, rect(115.0, 18.0, 96.0, 31.0));
@@ -1553,10 +1776,13 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
         search: search as usize, detail: detail as usize, detail_container: detail_container as usize,
         result_label: result_label as usize,
         refresh_button: refresh_button as usize,
-        project_controls: [project_label as usize, codex_button as usize, codex_caption as usize,
+        project_controls: [codex_button as usize, codex_caption as usize,
                            fallback_button as usize, project_button as usize, stage_button as usize],
         codex_button: codex_button as usize, codex_caption: codex_caption as usize,
-        codex_access: stock_codex::Access::SignedOut,
+        codex_access: stock_codex::Access::SignedOut, codex_chat: None,
+        setup_bar: setup_bar as usize, setup_count: setup_count as usize, setup_next: setup_next as usize,
+        setup_checklist, install_codex: install_codex as usize,
+        has_project: false, components_ready: crate::components::codex_cli_available(),
         rows: Vec::new(), visible: Vec::new(), active_app: None, query: String::new(), catalogue_generation: 0, located: Default::default(), installations: Default::default(),
         library_state: None, adopted: Default::default(), icons, bundle_icons: Default::default(),
         busy: false, signed_in: false, editor_open: false, selected: None,
@@ -1565,6 +1791,10 @@ unsafe fn make_screen(app: Obj) -> Result<Screen, String> {
 
 unsafe fn capture_hidden(path: &str) -> Result<(), String> {
     let view = screen(|view| view.content as Obj).ok_or("No AppKit view.")?;
+    capture_view(view, path)
+}
+
+unsafe fn capture_view(view: Obj, path: &str) -> Result<(), String> {
     let bounds = bounds(view);
     send!(view, "layoutSubtreeIfNeeded" => ());
     let snapshot = send!(view, "bitmapImageRepForCachingDisplayInRect:", (bounds): Rect => Obj);
@@ -1614,6 +1844,30 @@ unsafe fn smoke_hidden() -> Result<(), String> {
     let library_preview = has_flag("--library-preview");
     let staff_preview = has_flag("--staff-preview");
     let unadopted_preview = has_flag("--unadopted-store-preview");
+    if has_flag("--codex-preview") {
+        let role = if staff_preview { identity::Role::Staff } else { identity::Role::Student };
+        account_changed(Some(AccountLabels {
+            name: role.name().into(), details: "Fixture".into(), codex_access: stock_codex::Access::Ready, has_project: true,
+        }));
+        let output = output.ok_or("A preview PNG path is required.")?;
+        return screen(|view| {
+            open_codex_panel(view, SelectedProject {
+                role, seat: "fixture".into(), id: "classroom-bookings".into(), folder: PathBuf::from("/tmp/Classroom Demo"),
+            }, false);
+            let chat = view.codex_chat.as_mut().ok_or("No coding panel.")?;
+            for event in [
+                stock_codex::CodingEvent::Message("I’ll update the booking formatter and run the existing tests.".into()),
+                stock_codex::CodingEvent::FileChanges,
+                stock_codex::CodingEvent::CommandStarted,
+                stock_codex::CodingEvent::CommandFinished(0),
+                stock_codex::CodingEvent::Message("The booking UI now displays an empty-state message. All three tests passed.".into()),
+            ] {
+                crate::onboarding_ui::append_coding_event(&mut chat.transcript, event);
+            }
+            render_coding_log(chat);
+            capture_view(send!(chat.window as Obj, "contentView" => Obj), output)
+        }).ok_or("No AppKit screen.")?;
+    }
 
     account_changed(None);
     line("Sign in to browse the TTA Store.");
@@ -1643,17 +1897,20 @@ unsafe fn smoke_hidden() -> Result<(), String> {
     let bundle = bundle.canonicalize().map_err(|error| error.to_string())?;
     apps[0].macos_version = Some("2.4.6".into());
     account_changed(Some(if staff_preview {
-        AccountLabels { name: "Robin Learning".into(), details: "Staff · Private Mac".into(), codex_access: stock_codex::Access::Ready }
+        AccountLabels { name: "Robin Learning".into(), details: "Staff · Private Mac".into(), codex_access: stock_codex::Access::Ready, has_project: true }
     } else {
-        AccountLabels { name: "Alex Learning".into(), details: "Student ID S17".into(), codex_access: stock_codex::Access::NoGrant }
+        AccountLabels { name: "Alex Learning".into(), details: "Student ID S17".into(), codex_access: stock_codex::Access::NoGrant, has_project: false }
     }));
     let snapshot = |fixture: Option<PathBuf>| apps.iter().map(|app| {
         let path = fixture.clone().filter(|_| app.id == "opencode");
         (app.id.clone(), library::status_for_path(app, path))
     }).collect();
     render_rows(apps.clone(), snapshot(None));
+    if screen(|view| view.active_app.is_some_and(|index| view.rows[index].id == "codex")) != Some(true) {
+        return Err("The initial Store selection did not show Codex.".into());
+    }
     let controls = screen(|view| {
-        let expected = if staff_preview { "Open Codex…" } else { "Codex access" };
+        let expected = if staff_preview { "Open Codex with TTA AI" } else { "Codex access" };
         let title = send!(view.codex_button as Obj, "title" => Obj);
         send!(title, "isEqualToString:", (string(expected)): Obj => bool)
     });
@@ -1671,6 +1928,10 @@ unsafe fn smoke_hidden() -> Result<(), String> {
 
     send!(widgets.1 as Obj, "performClick:", (std::ptr::null_mut()): Obj => ());
     render_rows(apps.clone(), snapshot(Some(bundle.clone())));
+    screen(|view| {
+        view.active_app = view.rows.iter().position(|app| app.id == "opencode");
+        draw_catalogue(view);
+    });
     if screen(|view| !send!(view.detail as Obj, "viewWithTag:", (ADD_LIBRARY): isize => Obj).is_null()) != Some(true) {
         return Err("An installed Store app did not offer Add to My Library.".into());
     }
@@ -1721,7 +1982,7 @@ unsafe fn smoke_hidden() -> Result<(), String> {
     send!(widgets.0 as Obj, "setStringValue:", (string("")): Obj => ());
     change_search(widgets.0 as Obj);
     screen(|view| {
-        view.active_app = Some(0);
+        view.active_app = view.rows.iter().position(|app| app.id == "codex");
         draw_catalogue(view);
     });
     line("Browse your classroom apps.");

@@ -1,6 +1,15 @@
-# Stock Codex CLI on Windows
+# Classroom Codex setup
 
-Use this pilot option on a private Windows account with remembered Classroom staff sign-in. Classroom checks your own VPS staging project and its read, write and inference permissions each time. The approved model is Claude Haiku 4.5. You must agree to send coding context to Claude and the project's model and funding must be available. OpenCode remains the classroom coding entry for students and when the CLI route is unavailable.
+For Classroom 0.1.7, use the [in-app setup and first project](../README.md#one-download-pilot-017) on Windows and Mac.
+
+## Archived 0.1.6 Windows CLI pilot
+
+Use a private Windows account and remember your own enrolled Classroom Google sign-in. Classroom checks your own staging project for read, edit and inference permission each time you launch. A missing grant or unavailable model stops the launch. OpenCode remains available for the projects you are already allowed to use.
+
+- **Student** uses TTA Student Local (Qwen on the private TTA VPS). Prompts and selected tool output reach that VPS. Student Codex does not use Claude or any hosted model.
+- **Staff** uses the existing Classroom Claude route if the project and funding are eligible. Classroom asks before sending coding context to Claude.
+
+Codex reads and edits your selected local folder. Sending files to the staging workspace is a separate, explicit Classroom action.
 
 ## Install the verified stock package
 
@@ -13,6 +22,6 @@ Use this pilot option on a private Windows account with remembered Classroom sta
    | ARM64 | `codex-package-aarch64-pc-windows-msvc.tar.gz` | `14be25935b91298592df93b5396a534f4881abf9afea99fde44280fcd4ae909a` |
 
 3. Extract the checked archive to `%LOCALAPPDATA%\TTA Stock Codex CLI\0.174.0` so `bin\codex.exe` and the accompanying `codex-resources` and `codex-path` directories are directly inside that folder. Use Windows' built-in archive extraction or `tar.exe -xf`. Keep Windows security settings in place. Classroom also checks the architecture-specific digest of the Codex EXE, the code-mode host, the command runner and sandbox setup EXE at launch.
-4. Reopen Classroom. Sign in with your own enrolled Google account, select a granted staging project and its local folder, then choose **Open Codex CLI**. The terminal opens in that folder, with separate Codex storage for your Classroom seat and project. Your normal Codex account and chats stay in their existing profile. Closing the CLI ends the short-lived gateway session. Use a private device and sign out of Classroom before switching accounts.
+4. Reopen Classroom. Sign in with your own enrolled Google account, select a granted staging project and its local folder, then choose **Open Codex CLI**. The terminal opens in that folder, with separate Codex storage for your Classroom seat and project. Your normal Codex account and chats stay in their existing profile. Closing the CLI closes its private gateway. Sign out of Classroom to end its device approval. Use a private device and sign out of Classroom before switching accounts.
 
 This runs the stock Codex terminal interface. The upstream Windows `codex app <folder>` command prints the requested workspace path rather than opening that folder in Desktop, and this pilot has not verified a separate stock Desktop profile on Windows. [Codex CLI reference](https://developers.openai.com/codex/cli/reference#codex-app)

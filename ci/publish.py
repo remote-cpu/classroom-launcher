@@ -13,6 +13,8 @@ import zipfile
 
 
 VARIANTS = ("windows-x64", "windows-arm64", "macos-universal", "source")
+# GitHub often has no Mac runner free; Windows users get the release without waiting for it.
+OPTIONAL = ("macos-universal",)
 
 
 def command(*args):
@@ -51,10 +53,12 @@ def digest(path):
 
 
 def verify_archives(dist, tag):
-    names = {f"TTA-Classroom-{tag.removeprefix('v')}-{variant}.zip" for variant in VARIANTS}
+    name = lambda variant: f"TTA-Classroom-{tag.removeprefix('v')}-{variant}.zip"
+    names = {name(variant) for variant in VARIANTS}
+    required = {name(variant) for variant in VARIANTS if variant not in OPTIONAL}
     paths = {path.name: path for path in dist.iterdir()}
-    if paths.keys() != names:
-        raise ValueError(f"Unexpected downloads: {sorted(paths.keys() ^ names)}")
+    if not required <= paths.keys() <= names:
+        raise ValueError(f"Unexpected downloads: {sorted((paths.keys() - names) | (required - paths.keys()))}")
     for archive in paths.values():
         if not archive.is_file() or archive.is_symlink():
             raise ValueError(f"Expected a regular archive: {archive.name}")

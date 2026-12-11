@@ -24,9 +24,61 @@ pub(super) enum Command {
     Workspace,
     Opencode,
     Codex,
+    InstallCodex,
+    Setup,
+    ChatPrompt(String),
+    ChatClear,
+    /// "" for the account's default Chat route, otherwise a hosted model alias.
+    ChatModel(String),
+    ChatStop,
+    ChatRetry,
+    ChatEdit,
+    ChatAttach,
+    ChatDetach(usize),
+    CodeStop,
+    CodeAttach,
+    UndoChanges,
+    ClearChanges,
+    OpenUpdate,
+    OpenChat(String),
+    ForgetChat(String),
+    OpenCodeSession(String),
+    ChatConsent,
+    CodexConsent,
+    OpencodeConsent,
+    Theme(String),
+    OpenFolder,
+    OpenPage(String),
+    OpenDiagnostics,
+    RunSelfTest,
+    ProblemSnapshot,
+    ReportProblem(ProblemReport),
+    OwnKeySave(OwnKeyInput),
+    OwnKeyRemove(String),
+    OwnKeyUse(String),
+    CloneRepo(String),
+    RunProject,
+    OpenRecent(String),
+    CodingPrompt(String),
+    CloseCodex,
     Project(String),
     Model(String),
     App(AppCommand),
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProblemReport {
+    pub(super) text: String,
+    pub(super) picture: bool,
+    #[serde(default)]
+    pub(super) send: bool,
+}
+/// A staff member's own API key, typed into the portal. Never logged.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OwnKeyInput {
+    pub(super) provider: String,
+    pub(super) key: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,7 +88,7 @@ pub(super) struct AppCommand {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum StoreAction { Open, Add, Install, Update }
+pub(super) enum StoreAction { Open, Add, Install, Update, Web }
 
 struct Hwnd(NonZeroIsize);
 impl HasWindowHandle for Hwnd {
@@ -77,7 +129,7 @@ impl View {
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
             .with_custom_protocol("tta-classroom".into(), |_, request| assets(request))
             .with_ipc_handler(move |message| {
-                if message.uri().to_string() == PAGE && message.body().len() <= 1024 {
+                if message.uri().to_string() == PAGE && message.body().len() <= 32_768 {
                     if let (Ok(command), Ok(mut queue)) =
                         (serde_json::from_str(message.body()), queue.try_borrow_mut())
                     {
@@ -135,9 +187,31 @@ impl View {
         // A test-only synthetic command checks the actual JS document, hosted
         // assets and WebView-to-Rust message boundary, without launching OAuth.
         let _ = self.view.evaluate_script(
-            "if (document.querySelector('[data-command=sign-in]:not(:disabled)') && !document.getElementById('sign-in').hidden && document.getElementById('classroom').hidden && getComputedStyle(document.querySelector('.bar')).display === 'flex') { window.ipc.postMessage(JSON.stringify({type:'sign-in',value:false})); }"
+            "if (document.querySelector('[data-command=sign-in]:not(:disabled)') && !document.getElementById('sign-in').hidden && document.getElementById('classroom').hidden && getComputedStyle(document.getElementById('sign-in')).display === 'grid') { window.ipc.postMessage(JSON.stringify({type:'sign-in',value:false})); }"
         );
     }
+}
+
+/// Background scenes drawn by ci/make-backgrounds.py; one per Appearance choice.
+fn artwork(path: &str) -> Option<&'static [u8]> {
+    Some(match path {
+        "/art/game.svg" => include_bytes!("classroom_web/art/game.svg"),
+        "/art/movies.svg" => include_bytes!("classroom_web/art/movies.svg"),
+        "/art/cartoon.svg" => include_bytes!("classroom_web/art/cartoon.svg"),
+        "/art/scifi.svg" => include_bytes!("classroom_web/art/scifi.svg"),
+        "/art/bangladesh.svg" => include_bytes!("classroom_web/art/bangladesh.svg"),
+        "/art/ocean.svg" => include_bytes!("classroom_web/art/ocean.svg"),
+        "/art/aurora.svg" => include_bytes!("classroom_web/art/aurora.svg"),
+        "/art/waves.svg" => include_bytes!("classroom_web/art/waves.svg"),
+        "/art/mountains.svg" => include_bytes!("classroom_web/art/mountains.svg"),
+        "/art/dhaka.svg" => include_bytes!("classroom_web/art/dhaka.svg"),
+        "/art/teagarden.svg" => include_bytes!("classroom_web/art/teagarden.svg"),
+        "/art/circuit.svg" => include_bytes!("classroom_web/art/circuit.svg"),
+        "/art/dinosaurs.svg" => include_bytes!("classroom_web/art/dinosaurs.svg"),
+        "/art/jungle.svg" => include_bytes!("classroom_web/art/jungle.svg"),
+        "/art/candy.svg" => include_bytes!("classroom_web/art/candy.svg"),
+        _ => return None,
+    })
 }
 
 fn assets(request: http::Request<Vec<u8>>) -> http::Response<Cow<'static, [u8]>> {
@@ -154,9 +228,9 @@ fn assets(request: http::Request<Vec<u8>>) -> http::Response<Cow<'static, [u8]>>
             "/classroom.css" => Some(("text/css; charset=utf-8", include_bytes!("classroom_web/classroom.css"))),
             "/classroom.js" => Some(("text/javascript; charset=utf-8", include_bytes!("classroom_web/classroom.js"))),
             "/brand.png" => Some(("image/png", include_bytes!("../assets/tta-logo.png"))),
-            path => path.strip_prefix("/icons/").and_then(|key| key.strip_suffix(".png"))
+            path => artwork(path).map(|bytes| ("image/svg+xml", bytes)).or_else(|| path.strip_prefix("/icons/").and_then(|key| key.strip_suffix(".png"))
                 .and_then(crate::app_icons::png)
-                .map(|bytes| ("image/png", bytes)),
+                .map(|bytes| ("image/png", bytes))),
         }
     };
     let (status, kind, bytes) = file.map_or((404, "text/plain", &b"Not found"[..]), |(kind, bytes)| (200, kind, bytes));

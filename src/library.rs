@@ -248,6 +248,13 @@ fn known_app(app: &Listing) -> Option<&'static BuiltIn> {
     })
 }
 
+/// A school-added entry with no reviewed installer is a website (e.g.
+/// CodeMe.Guru): Classroom opens its exact catalogue address in the browser.
+pub fn is_web_app(app: &Listing) -> bool {
+    known_app(app).is_none() && curated_identity(&app.publisher_url).is_none()
+        && app.id.starts_with("custom-") && physical_url(&app.publisher_url)
+}
+
 /// Resolve known art from the actual local catalogue identity, never an icon URL.
 pub fn app_icon_key(app: &Listing) -> &str {
     known_app(app).map_or(app.id.as_str(), |known| known.id)
@@ -1294,10 +1301,11 @@ pub fn open_program(app: &Listing, path: &Path) -> Result<(), String> {
 pub fn check_coding_editor(path: &Path) -> Result<(), String> {
     if pinned_file(path, OPENCODE_DESKTOP_SHAS).is_ok()
         || installed_version(path).as_deref().and_then(parse_version)
-            .is_some_and(|version| matches!(version, [2, 4, 5, 0] | [2, 4, 6, 0])) {
+            // 2.4.5 and later 2.x releases: the private profile and bridge use the same config.
+            .is_some_and(|version| version[0] == 2 && (version[1], version[2]) >= (4, 5)) {
         Ok(())
     } else {
-        Err("The coding workspace supports OpenCode Desktop 2.4.5 or 2.4.6. Open starts other verified installed versions without the coding workspace.".into())
+        Err("The coding workspace needs OpenCode Desktop 2.4.5 or a later 2.x version. Open starts other verified installed versions without the coding workspace.".into())
     }
 }
 
@@ -1976,6 +1984,19 @@ mod tests {
             format!("custom-{}", "b".repeat(32)));
         let plugin = rows.iter().find(|row| row.title == "Krita plugin").unwrap();
         assert!(!can_winget(plugin) && mac_cask(plugin).is_none());
+    }
+
+    #[test]
+    fn school_websites_open_in_the_browser_but_installable_apps_do_not() {
+        let site = Listing { id: format!("custom-{}", "a".repeat(32)), title: "Codeme".into(),
+            description: String::new(), publisher_url: "https://codeme.guru/".into(),
+            windows_version: None, macos_version: None, macos_cask_token: None };
+        assert!(is_web_app(&site));
+        let codex = Listing { title: "Codex".into(), publisher_url: "https://chatgpt.com/download/".into(), ..site.clone() };
+        assert!(!is_web_app(&codex));
+        let vscode = Listing { publisher_url: "https://code.visualstudio.com/download".into(), ..site.clone() };
+        assert!(!is_web_app(&vscode));
+        assert!(placeholders().iter().all(|app| !is_web_app(app)));
     }
 
     #[test]

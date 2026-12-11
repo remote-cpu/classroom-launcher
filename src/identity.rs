@@ -91,16 +91,24 @@ impl NativeDevice {
         )
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn stock_codex_exchange(&self, data: Value) -> Result<Value, ApiError> {
-        if self.role != Role::Staff || !self.remembered() || !self.active() {
-            return Err(ApiError::local("Use an enrolled staff account on a private device."));
+        if self.role != Role::Staff || !self.active() {
+            return Err(ApiError::local("Use an enrolled staff account."));
         }
         let token = self.current_api_token()?;
         if !self.active() { return Err(ApiError::local("Sign in again.")); }
         let approval = portal("/ct183/claude-codex/v1/session/exchange", Some(data), Some(&token), None, 2048)?;
         if !self.active() { return Err(ApiError::local("Sign in again.")); }
         Ok(approval)
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn stock_codex_student_token(&self) -> Result<String, ApiError> {
+        if self.role != Role::Student || !self.active() {
+            return Err(ApiError::local("Use your enrolled student account."));
+        }
+        self.current_api_token()
     }
 
     fn current_api_token(&self) -> Result<String, ApiError> {
@@ -220,12 +228,26 @@ fn portal(path: &str, data: Option<Value>, token: Option<&str>, idempotency: Opt
     }
     let response = match data {
         Some(body) => request.send_json(body),
-        None => request.call(),
+        None => {
+            // Reading (GET) changes nothing on the server, so one retry after a short
+            // outage or restart is safe.
+            match request.clone().call() {
+                Err(ureq::Error::Transport(_)) | Err(ureq::Error::Status(502..=504, _)) => {
+                    crate::diagnostics::log(&format!("TTA {path}: no answer or server error; retrying once in 3 s"));
+                    std::thread::sleep(Duration::from_secs(3));
+                    request.call()
+                }
+                other => other,
+            }
+        }
     };
     let response = match response {
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
-        Err(_) => return Err(ApiError::local("The Classroom service could not confirm this request. No automatic retry was made.")),
+        Err(error) => {
+            crate::diagnostics::log(&format!("TTA {path}: could not connect ({})", error.kind()));
+            return Err(ApiError::local("The TTA AI server (pilot.thetechacademy.net) did not answer. It may be restarting. Wait a minute, then send again. Your files are unchanged."));
+        }
     };
     let status = response.status();
     let retry_after = response.header("Retry-After").and_then(|value| value.parse::<u16>().ok()).filter(|value| (1..=300).contains(value));
@@ -234,6 +256,9 @@ fn portal(path: &str, data: Option<Value>, token: Option<&str>, idempotency: Opt
         .map_err(|_| ApiError::local("The Classroom service returned an unreadable response."))?;
     if bytes.len() as u64 > limit {
         return Err(ApiError::local("The Classroom response exceeded its size limit."));
+    }
+    if status != 200 {
+        crate::diagnostics::log(&format!("TTA {path}: status {status}"));
     }
     if status == 200 {
         return serde_json::from_slice(&bytes).map_err(|_| ApiError::local("The Classroom service returned an unusable response."));
@@ -250,6 +275,7 @@ fn portal(path: &str, data: Option<Value>, token: Option<&str>, idempotency: Opt
         (429, Some("The local model is at its usage limit.")) => "Private Qwen permits four inference steps in a rolling five-minute window.",
         (429, Some("The local model is busy.")) => "Private Qwen is busy. The request did not start.",
         (429, _) => "The Classroom route declined this request because of a limit.",
+        (500..=599, _) => "The TTA AI server (pilot.thetechacademy.net) had a problem with this request. Wait a minute, then send again. Your files are unchanged.",
         _ => "The Classroom service could not confirm this request. No automatic retry was made.",
     };
     Err(ApiError { status: Some(status), message: message.into(), retry_after })
@@ -512,10 +538,6 @@ pub(crate) fn fixture(role: Role) -> NativeDevice {
 pub fn sign_in(remember: bool, open_browser: impl Fn(&str) -> Result<(), String>) -> Result<NativeDevice, String> {
     let result = (|| {
         let _reservation = if remember { Some(reservation()?) } else { None };
-        if remember && (device::read(Role::Staff).map_err(ApiError::local)?.is_some()
-            || device::read(Role::Student).map_err(ApiError::local)?.is_some()) {
-            return Err(ApiError::local("Restore or sign out of the saved Classroom account before remembering a different one."));
-        }
         let discovered = exchange("/ct183/classroom", &open_browser)?;
         let role = Role::from_name(field(&discovered, "role")).ok_or_else(|| ApiError::local("The portal did not confirm an enrolled Classroom role."))?;
         let packet = if role == Role::Staff { access(discovered, role)? } else {
@@ -531,7 +553,29 @@ pub fn sign_in(remember: bool, open_browser: impl Fn(&str) -> Result<(), String>
             }
             native
         };
-        if remember { remember_or_revoke(role, &packet.auth.refresh)?; }
+        if remember {
+            // Google decides who signs in. A sign-in already saved on this PC is replaced
+            // when it is the same person or no longer works; another person's working
+            // sign-in is kept and this one is not remembered.
+            for saved_role in [Role::Staff, Role::Student] {
+                let Some(saved) = device::read(saved_role).map_err(ApiError::local)? else { continue };
+                match rotate(saved_role, &saved) {
+                    Ok(other) if other.seat != packet.seat => {
+                        let _ = device::write(saved_role, &other.auth.refresh);
+                        let _ = revoke(role, &packet.auth.refresh);
+                        return Err(ApiError::local("Another account is kept signed in on this PC. Sign that account out first, or untick Keep me signed in."));
+                    }
+                    Ok(other) => { let _ = revoke(saved_role, &other.auth.refresh); }
+                    Err(error) if !matches!(error.status, Some(401 | 404 | 410)) => {
+                        let _ = revoke(role, &packet.auth.refresh);
+                        return Err(error);
+                    }
+                    Err(_) => {}
+                }
+                device::delete(saved_role).map_err(ApiError::local)?;
+            }
+            remember_or_revoke(role, &packet.auth.refresh)?;
+        }
         Ok(device_from(role, packet, remember))
     })();
     result.map_err(|error: ApiError| error.message)
@@ -541,6 +585,14 @@ pub fn restore() -> Result<Option<NativeDevice>, String> {
     if !cfg!(any(windows, target_os = "macos")) { return Ok(None); }
     let result = (|| {
         let _reservation = reservation()?;
+        restore_locked()
+    })();
+    result.map_err(|error: ApiError| error.message)
+}
+
+/// The saved sign-in, renewed; the caller holds the reservation.
+fn restore_locked() -> Result<Option<NativeDevice>, ApiError> {
+    {
         let staff = device::read(Role::Staff).map_err(ApiError::local)?;
         let student = device::read(Role::Student).map_err(ApiError::local)?;
         let (role, refresh) = match (staff, student) {
@@ -560,8 +612,7 @@ pub fn restore() -> Result<Option<NativeDevice>, String> {
             }
             Err(error) => Err(error),
         }
-    })();
-    result.map_err(|error: ApiError| error.message)
+    }
 }
 
 pub fn sign_out(identity: &NativeDevice) -> Result<(), String> {
@@ -574,9 +625,28 @@ pub fn sign_out(identity: &NativeDevice) -> Result<(), String> {
         // Revoke this device, without deleting an approval which another
         // launcher replaced for a different identity since this session began.
         let saved = if identity.remember { device::read(identity.role)? } else { None };
-        let token = saved.as_deref().filter(|value| *value == auth.refresh).unwrap_or(&auth.refresh);
-        revoke(identity.role, token).map_err(|error| error.message)?;
-        if saved.as_deref() == Some(&auth.refresh) { device::delete(identity.role)?; }
+        // A sign-in the TTA server already treats as ended (401/404/410) counts as signed out.
+        match revoke(identity.role, &auth.refresh) {
+            Ok(()) => {}
+            Err(error) if matches!(error.status, Some(401 | 404 | 410)) => {}
+            Err(error) => return Err(error.message),
+        }
+        match saved.as_deref() {
+            Some(value) if value == auth.refresh => device::delete(identity.role)?,
+            // Another copy of the portal renewed this account's saved sign-in meanwhile:
+            // end and delete that one too, but never a different account's.
+            Some(value) => if let Ok(other) = rotate(identity.role, value) {
+                if other.seat == identity.seat {
+                    let _ = revoke(identity.role, &other.auth.refresh);
+                    device::delete(identity.role)?;
+                } else {
+                    let _ = device::write(identity.role, &other.auth.refresh);
+                }
+            } else {
+                device::delete(identity.role)?;
+            },
+            None => {}
+        }
         *active = None;
     }
     Ok(())
