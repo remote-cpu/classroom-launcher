@@ -744,9 +744,10 @@ impl Bridge<'_> {
         }
         if body["model"] != self.model() { return stop("Choose the approved private project model."); }
         if self.gateway { return self.complete_gateway(body); }
-        let Some(messages) = body["messages"].as_array().filter(|items| items.len() <= 150) else {
-            return stop("The local session cannot fit this message history.");
-        };
+        let Some(all) = body["messages"].as_array() else { return stop("Enter a project request."); };
+        // A long OpenCode session keeps its whole history. Only the latest messages are needed
+        // (a turn has at most STEP_LIMIT tool results), so older ones are left out, not refused.
+        let messages = &all[all.len().saturating_sub(150)..];
         let Some((at, mut goal)) = messages.iter().enumerate().rev().find_map(|(index,message)| {
             if message["role"] != "user" { return None; }
             content(&message["content"]).map(|value| (index, value))
@@ -829,7 +830,7 @@ impl Bridge<'_> {
         if core.len() + goal_line.len() > cap - 200 { return stop("Shorten the current request for the selected model."); }
         let mut history = Vec::new();
         let mut used = core.len() + goal_line.len();
-        let context = if self.route.is_some() || scope.is_some() { &messages[at..] } else { messages.as_slice() };
+        let context = if self.route.is_some() || scope.is_some() { &messages[at..] } else { messages };
         for item in context.iter().rev() {
             if std::ptr::eq(item, &messages[at]) { continue; }
             let Some(role) = item["role"].as_str().filter(|role| matches!(*role, "user" | "assistant" | "tool")) else { continue; };
@@ -1254,6 +1255,31 @@ mod tests {
         assert!(matches!(Checkout::open(&folder, &replacement, &project.id),
             Err(error) if error.contains("another approved project or seat")));
         assert!(replacement.active());
+    }
+
+    #[test]
+    fn long_session_keeps_working_with_its_latest_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let device = crate::identity::fixture_portal(Role::Staff, |_, _| Ok(json!({})));
+        let tools = ["read","write"].into_iter().map(str::to_owned).collect();
+        let project = Project { id:"fixture-app".into(), permissions: BTreeSet::new() };
+        let checkout = Checkout::open(&folder,&device,&project.id).unwrap();
+        let fixture = |prompt: &str| {
+            assert!(prompt.contains("Improve the website"));
+            json!({"content":r#"{"text":"improved"}"#,"provider":"tta-local","model":"staff-local",
+                   "cost_upper_usd":"0","finish_reason":"stop"})
+        };
+        let bridge = Bridge { project:&project, identity:&device, checkout:Mutex::new(checkout), tools:&tools,
+            authorization:"Bearer fixture".into(), host:"127.0.0.1:1".into(), route:None, gateway:false,
+            seen:Mutex::new(std::collections::BTreeMap::new()), fixture:Some(&fixture) };
+        let mut messages: Vec<Value> = (0..200).map(|index| if index % 2 == 0 {
+            json!({"role":"user","content":format!("old request {index}")})
+        } else { json!({"role":"assistant","content":"done"}) }).collect();
+        messages.push(json!({"role":"user","content":"Improve the website"}));
+        let tools_list = json!([{"type":"function","function":{"name":"tta_read"}},{"type":"function","function":{"name":"tta_write"}}]);
+        let (reply,_) = bridge.complete(&json!({"model":MODEL,"messages":messages,"tools":tools_list}));
+        assert_eq!(reply["content"], "improved");
     }
 
     #[test]
