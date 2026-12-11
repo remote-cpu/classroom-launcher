@@ -780,7 +780,7 @@ impl Bridge<'_> {
             _ => format!("Latest user goal: {}\n", json!(goal)),
         };
         // Room is kept for the "shorter step" note a cut-off answer is resent with.
-        let cap = (if self.route.is_some() { 3900 } else { 1850 }) - SHORTER.len() - 2;
+        let cap = (if self.route.is_some() { 3900 } else { 1850 }) - SHORTER.len() - REPEATED.len() - 4;
         if core.len() + goal_line.len() > cap - 200 { return stop("Shorten the current request for the selected model."); }
         let mut history = Vec::new();
         let mut used = core.len() + goal_line.len();
@@ -815,7 +815,7 @@ impl Bridge<'_> {
         // A model that tries to write a whole page in one step runs out of output and its
         // answer is cut off. It is asked once more, for a smaller step, before giving up.
         let mut attempt = 0;
-        let packet = loop {
+        loop {
         // OpenCode can send identical explicit Continue text after separate failures.
         // Hash the preceding local turn as well so it cannot replay the previous attempt.
         let prior_turn = if resumed || references_prior || next.is_some() { &messages[..at] } else { &[] };
@@ -858,15 +858,13 @@ impl Bridge<'_> {
                 || route.providers.contains(&actual) && cost.is_some_and(|amount| amount.is_finite() && amount >= 0.0)
         } else { local };
         if !route_ok { return stop("The service returned a route outside this approved session."); }
-        if packet["finish_reason"] == "length" && attempt == 0 {
+        if packet["finish_reason"] == "length" && !prompt.contains(SHORTER) && attempt < 2 {
             attempt += 1;
             crate::diagnostics::log("OpenCode step was cut off at the output limit; asking for a smaller step");
             prompt.push('\n');
             prompt.push_str(SHORTER);
             continue;
         }
-        break packet;
-        };
         if packet["finish_reason"] == "length" {
             return stop("The answer was too long for the selected model, even in a smaller step. Completed local edits remain on disk. Ask for one part at a time, for example \"make the home page first\".");
         }
@@ -883,7 +881,7 @@ impl Bridge<'_> {
         if !allowed.iter().any(|name| name == action) || !result["args"].is_object() {
             return stop("The model proposed a project action outside the current grant.");
         }
-        if let Some(prefix) = scope {
+        if let Some(prefix) = scope.as_deref() {
             if result["args"]["path"].as_str().is_some_and(|name| !name.starts_with(&prefix)) {
                 return stop("The model proposed a path outside the requested app subfolder. Other local files were left alone.");
             }
@@ -891,9 +889,18 @@ impl Bridge<'_> {
         let mut args = result["args"].clone();
         if next.is_some() && matches!(action,"build"|"test") { args["language"] = json!("node"); }
         if duplicate_action(&messages[at + 1..], action, &args) {
-            return stop("Skipped a repeated local tool action for the same project state. See its prior result. Saved edits remain on disk.");
+            // Asked once to move on instead of repeating a look it already made.
+            if !prompt.contains(REPEATED) && attempt < 2 {
+                attempt += 1;
+                crate::diagnostics::log(&format!("OpenCode step repeated {action}; asking for the next step"));
+                prompt.push('\n');
+                prompt.push_str(REPEATED);
+                continue;
+            }
+            return stop("The model kept repeating the same step. Saved edits remain on disk. Ask again with the next step, for example \"now write index.html\".");
         }
-        tool_call(action, &args)
+        return tool_call(action, &args);
+        }
     }
 }
 
@@ -904,6 +911,10 @@ const STEP_LIMIT: usize = 20;
 const PIECES: &str = "Keep each step small: a write holds at most about 120 lines. For a bigger page, \
 write a short working first version, then add each further section with replace (replace a unique \
 closing line such as </main> with the new section plus that line). Put CSS and JavaScript in their own files.";
+
+/// Added to a step that repeated a read, list or check it already made in this request.
+const REPEATED: &str = "You already made that exact tool call in this request and its result is above. \
+Do not repeat it: take the next step, such as writing the file.";
 
 /// Added to a step that was cut off at the output limit, before it is sent again.
 const SHORTER: &str = "Your previous answer was too long and was cut off. Take a much smaller step now: \
