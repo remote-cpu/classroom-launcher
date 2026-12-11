@@ -25,6 +25,13 @@ const MODEL: &str = "staff-local";
 /// long prompts, long replies and real tool calls, instead of the short `inference` route.
 pub const GATEWAY: &str = "TTA AI";
 
+/// Whether OpenCode offers the TTA AI route. Off: the gateway refuses OpenCode's tools on
+/// the Code route (502 "Provider usage is unverified"). Set TTA_OPENCODE_GATEWAY=1 to try it
+/// once TTA allows them.
+pub fn gateway_enabled() -> bool {
+    std::env::var("TTA_OPENCODE_GATEWAY").is_ok_and(|value| value == "1")
+}
+
 /// Instructions for OpenCode steps on the TTA AI route.
 const GATEWAY_INSTRUCTIONS: &str = "You are a skilled coding assistant working in the user's local project folder \
 through tools. Start by listing the project. Read a file before changing it. Put a new site or app in its own \

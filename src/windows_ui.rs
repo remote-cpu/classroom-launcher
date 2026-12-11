@@ -1170,7 +1170,8 @@ impl Window {
             for alias in &self.hosted_models {
                 SendMessageW(combo, 0x0143, 0, wide(alias).as_ptr() as isize);
             }
-            let auto = self.hosted_models.iter().position(|alias| alias == coding::GATEWAY).map_or(0, |index| index + 1);
+            let auto = self.hosted_models.iter().position(|alias| alias == coding::GATEWAY)
+            .or_else(|| self.hosted_models.iter().position(|alias| alias == "Auto")).map_or(0, |index| index + 1);
             SendMessageW(combo, 0x014e, auto, 0);
         }
     }
@@ -1495,7 +1496,8 @@ Publisher
             model = Some(alias.clone());
         }
         // Consent applies only to this launch; the list goes back to the default (TTA AI).
-        let auto = self.hosted_models.iter().position(|alias| alias == coding::GATEWAY).map_or(0, |index| index + 1);
+        let auto = self.hosted_models.iter().position(|alias| alias == coding::GATEWAY)
+            .or_else(|| self.hosted_models.iter().position(|alias| alias == "Auto")).map_or(0, |index| index + 1);
         unsafe {
             SendMessageW(ctrl(hwnd, ID_MODEL), 0x014e, auto, 0);
         }
@@ -2380,11 +2382,15 @@ Publisher
                     if self.model_project.as_deref() == Some(id.as_str()) {
                         match result {
                             Ok(mut aliases)=>{
-                                // TTA AI (the Code page's route) is first and the default: it builds far
-                                // better than the short inference route behind the other hosted options.
+                                // TTA AI (the Code page's route) builds far better than the short inference
+                                // route, but the gateway refuses OpenCode's tools there (502 "Provider usage is
+                                // unverified"), so it is offered only once TTA enables it (coding::gateway_enabled).
                                 aliases.retain(|alias| alias != coding::GATEWAY);
-                                aliases.insert(0, coding::GATEWAY.to_owned());
-                                let info="TTA AI is selected: the same AI as the Code page, on the school allowance.";
+                                if coding::gateway_enabled() { aliases.insert(0, coding::GATEWAY.to_owned()); }
+                                let info=if aliases.first().is_some_and(|alias| alias == coding::GATEWAY) {"TTA AI is selected: the same AI as the Code page, on the school allowance."}
+                                    else if aliases.is_empty() {"Private local Qwen is available for this workspace."}
+                                    else if aliases.iter().any(|alias| alias == "Auto") {"Auto is selected: TTA picks the best approved model for each request."}
+                                    else {"Private local Qwen is selected. Approved hosted models are optional."};
                                 self.set_models(hwnd,aliases);
                                 self.status(hwnd,info);
                             }
