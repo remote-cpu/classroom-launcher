@@ -1805,7 +1805,7 @@ Publisher
             "attached": {"files": self.code_attached, "counter": self.attach_counter},
             "update": self.update.as_ref().map(|(version, _)| version),
             "setupStatus": if self.installing_components { self.component_progress.clone() } else { self.setup_status.clone() },
-            "apps": apps, "controls": controls, "canApps": can_apps, "installing": self.installing,
+            "apps": apps, "controls": controls, "editorOpen": self.editor_open, "canApps": can_apps, "installing": self.installing,
             "projects": projects, "selectedProject": if approved { selected.map(|project| project.id) } else { None },
             "models": models, "selectedModel": selected_model, "canSelectProject": can_apps,
             "componentProgress": self.component_progress,

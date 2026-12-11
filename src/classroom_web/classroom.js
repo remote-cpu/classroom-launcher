@@ -712,7 +712,9 @@
     byId("codex-send").hidden = Boolean(codex?.running);
     byId("code-stop").hidden = !codex?.running;
     byId("codex-prompt").disabled = byId("codex-send").disabled = Boolean(blocked);
+    byId("codex-prompt").placeholder = state.editorOpen ? "Close OpenCode to use Code here." : "Ask the assistant to create, change or test something…";
     byId("composer-hint").textContent = !ready.all ? "Finish setup first: Home → Continue setup."
+      : state.editorOpen ? "OpenCode is open on this project. Close the OpenCode window to use Code here, so the two don't change the same files at once."
       : codex?.running ? "The assistant is working. You can keep this window open."
       : "Press Enter to send, Shift+Enter for a new line. Files stay in your project folder." + payerNote();
   }
