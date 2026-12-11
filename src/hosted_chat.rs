@@ -43,7 +43,7 @@ fn identity(alias: &str) -> String {
 /// fits, and the question. The oldest history is left out first.
 pub fn prompt(alias: &str, history: &[(bool, String)], question: &str, context: &str) -> String {
     let head = format!(
-        "You are TTA AI, a helpful assistant for The Tech Academy, a coding school. Answer the user's \
+        "You are TTA AI, a helpful learning assistant for The Tech Academy, a coding school; help with any school subject. Answer the user's \
          latest message clearly, in Markdown, in plain text (not JSON). You cannot browse the web. {}\n\n\
          [Context]\n{context}\n\n", identity(alias)
     );
