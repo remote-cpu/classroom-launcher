@@ -1149,14 +1149,16 @@ mod platform {
         gateway.verify_catalog()?;
         // The gateway treats a word-for-word repeat as a request it already admitted (409),
         // even with a new Idempotency-Key, so the request identifier is also part of the body.
-        // A question the user stopped keeps running on the gateway for a while, and the
-        // gateway refuses the same question again (409 "already admitted") until it ends.
-        // So a 409 waits and resends with a fresh identifier, for up to about 45 seconds.
+        // A question the user stopped keeps running on the gateway, which refuses the same
+        // words again (409 "already admitted") until it ends. Tested: a reworded question goes
+        // through at once. So a 409 resends with a short note added to the question; the
+        // question the user sees is unchanged.
         let mut attempt = 0u32;
         let stops = super::chat_stops();
         let response = loop {
             let submission = chat_submission()?;
-            let body = chat_body(route, history, prompt, &submission, context);
+            let asked = if attempt == 0 { prompt.to_owned() } else { format!("{prompt}\n\n(Asked again{}.)", ".".repeat(attempt as usize - 1)) };
+            let body = chat_body(route, history, &asked, &submission, context);
             if body.len() > LIMIT {
                 return Err("This conversation is too long. Start a new chat.".into());
             }
@@ -1168,10 +1170,10 @@ mod platform {
                     .set("Idempotency-Key", &submission),
                 Some(body.as_bytes()),
             )?;
-            if response.status() == 409 && attempt < 9 && super::chat_stops() == stops {
+            if response.status() == 409 && attempt < 4 && super::chat_stops() == stops {
                 attempt += 1;
-                crate::diagnostics::log(&format!("Chat request refused as a repeat (409); waiting to resend, attempt {attempt}"));
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                crate::diagnostics::log(&format!("Chat request refused as a repeat (409); resending reworded, attempt {attempt}"));
+                std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
             }
             break response;

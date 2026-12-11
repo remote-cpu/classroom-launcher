@@ -1195,7 +1195,8 @@
     show("chat");
     // A question from Home starts its own chat instead of joining the one left open.
     if ((state?.chat?.messages || []).length && !state.chat.running) send("chat-clear");
-    byId("chat-prompt").value = prompt;
+    // Kept in the box only while the notice is up, so Not now does not lose the question.
+    byId("chat-prompt").value = state.chatConsented ? "" : prompt;
     sendChat(prompt);
   });
   byId("chat-prompt").addEventListener("keydown", event => {
