@@ -1,6 +1,6 @@
 [package]
 name = "tta-classroom"
-version = "0.1.35"
+version = "0.1.36"
 description = "Native TTA classroom library and coding launcher"
 edition = "2021"
 rust-version = "1.95"

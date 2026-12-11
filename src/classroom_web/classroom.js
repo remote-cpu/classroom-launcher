@@ -239,7 +239,9 @@
     const model = kind === "chat" && chatPick ? chatPick.label : state?.hostedModel ? "hosted Claude" : "TTA Auto";
     if (kind === "hosted") {
       byId("consent-title").textContent = "Open OpenCode with " + state.selectedModel;
-      byId("consent-text").textContent = state.selectedModel === "Auto"
+      byId("consent-text").textContent = state.selectedModel === "TTA AI"
+        ? "TTA AI is the same AI as the Code page. Your prompts, project files you open and tool output go to it through the TTA gateway."
+        : state.selectedModel === "Auto"
         ? "Auto lets TTA choose the best approved AI model for each request. Your prompts and selected tool output go to that model through the TTA gateway."
         : "Your prompts and selected tool output go to " + state.selectedModel + " through the TTA gateway.";
       const points = ["This applies to this OpenCode session only.", "Requests count toward your project’s AI allowance."];

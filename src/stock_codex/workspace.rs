@@ -371,7 +371,7 @@ fn gateway_path(method: &str, url: &str, private: &str) -> Option<String> {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-pub use platform::{chat_turn, device_access, recent_sessions, report_inbox_live, run_turn, send_report};
+pub use platform::{chat_turn, tool_turn, device_access, recent_sessions, report_inbox_live, run_turn, send_report};
 
 /// A saved Codex conversation that the Home page offers to continue.
 #[derive(Clone, Debug, PartialEq)]
@@ -1198,6 +1198,128 @@ mod platform {
             });
         }
         read_chat_stream(response.into_reader(), &mut delta)
+    }
+
+    /// One OpenCode step over the same TTA route as Code and Chat: the Responses API, with
+    /// function tools. It allows far longer prompts and replies than the `inference` route.
+    /// Returns the response's output items (messages and function calls) and whether the reply
+    /// was cut off at the output limit.
+    pub fn tool_turn(
+        device: &NativeDevice,
+        project_id: &str,
+        instructions: &str,
+        input: Vec<serde_json::Value>,
+        tools: Vec<serde_json::Value>,
+    ) -> Result<(Vec<serde_json::Value>, bool), String> {
+        let scope = account_access(Some(device));
+        if scope != Access::Ready {
+            return Err(scope.message().into());
+        }
+        let route = Route::account(device).ok_or("No TTA AI route is available for this account.")?;
+        let grant = crate::coding::projects(device)?
+            .into_iter()
+            .find(|project| project.id == project_id)
+            .ok_or("This account does not have access to that project.")?;
+        if !["read", "infer"].iter().all(|action| grant.permissions.contains(*action)) {
+            return Err("This project is not approved for TTA AI.".into());
+        }
+        let gateway = Gateway {
+            agent: upstream()?,
+            authority: match route {
+                Route::StaffClaude => Authority::Staff(std::sync::Mutex::new(exchange(device, project_id)?)),
+                Route::StudentAuto => Authority::Student,
+            },
+            device,
+            private: String::new(),
+            host: String::new(),
+            endpoint: format!("{ORIGIN}{}", route.endpoint(project_id)?),
+            route,
+            status: std::sync::atomic::AtomicU16::new(0),
+            reason: Default::default(),
+        };
+        gateway.verify_catalog()?;
+        let mut attempt = 0u32;
+        let response = loop {
+            let submission = chat_submission()?;
+            let mut input = input.clone();
+            if attempt > 0 {
+                // A 409 means the gateway saw these exact words already; a small note makes it new.
+                input.push(serde_json::json!({"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":format!("(Continue{}.)", ".".repeat(attempt as usize - 1))}]}));
+            }
+            let body = serde_json::json!({
+                "model": route.model(), "instructions": instructions, "input": input,
+                "tools": tools, "tool_choice": "auto", "parallel_tool_calls": false,
+                "store": false, "stream": true, "include": [], "prompt_cache_key": submission,
+            }).to_string();
+            if body.len() > 400_000 {
+                return Err("This OpenCode conversation is too long. Start a new session in OpenCode.".into());
+            }
+            let response = send(
+                gateway.request("POST", "responses")?
+                    .set("Accept", "text/event-stream")
+                    .set("Idempotency-Key", &submission),
+                Some(body.as_bytes()),
+            )?;
+            if response.status() == 409 && attempt < 4 {
+                attempt += 1;
+                crate::diagnostics::log(&format!("OpenCode step refused as a repeat (409); resending, attempt {attempt}"));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+            break response;
+        };
+        let status = response.status();
+        gateway.status.store(status, std::sync::atomic::Ordering::Relaxed);
+        let stream = response.header("Content-Type").is_some_and(|kind| kind.starts_with("text/event-stream"));
+        if status != 200 || !stream {
+            let mut text = String::new();
+            let _ = response.into_reader().take(16_384).read_to_string(&mut text);
+            crate::diagnostics::log(&format!("OpenCode step failed: status {status}; body: {text}"));
+            let reported = serde_json::from_str::<serde_json::Value>(&text).ok()
+                .and_then(|value| value["error"]["message"].as_str().map(str::to_owned));
+            if let Some(message) = allowance_failure(status, reported.as_deref().unwrap_or_default()) {
+                return Err(message);
+            }
+            return Err(match (gateway.failed_upstream(), reported) {
+                (true, _) | (false, None) => chat_failure(status),
+                (false, Some(message)) => format!("TTA AI could not answer: {}", clean(&message)),
+            });
+        }
+        read_tool_stream(response.into_reader())
+    }
+
+    /// Collects the output items of a streamed Responses reply.
+    pub(super) fn read_tool_stream(reader: impl Read) -> Result<(Vec<serde_json::Value>, bool), String> {
+        use std::io::BufRead;
+        let mut items = Vec::new();
+        for line in std::io::BufReader::new(reader.take(8 * 1024 * 1024)).lines() {
+            let line = line.map_err(|_| "The TTA AI answer was interrupted.".to_owned())?;
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue; };
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else { continue; };
+            match event["type"].as_str().unwrap_or_default() {
+                "response.output_item.done" => items.push(event["item"].clone()),
+                "response.completed" => {
+                    if let Some(output) = event["response"]["output"].as_array().filter(|output| !output.is_empty()) {
+                        items = output.clone();
+                    }
+                    return Ok((items, false));
+                }
+                "response.incomplete" => return Ok((items, true)),
+                "response.failed" | "error" => {
+                    let message = event["response"]["error"]["message"].as_str()
+                        .or_else(|| event["message"].as_str())
+                        .or_else(|| event["error"]["message"].as_str())
+                        .map(clean);
+                    return Err(match message {
+                        Some(message) => format!("TTA AI stopped: {message}"),
+                        None => "TTA AI stopped before finishing the answer.".into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if items.is_empty() { Err("TTA AI ended without an answer.".into()) } else { Ok((items, false)) }
     }
 
     /// A new gateway submission identifier for one Codex request.

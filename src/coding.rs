@@ -21,6 +21,21 @@ pub use crate::next_build::{plan_next_build, run_next_build};
 
 const ACTIONS: &[&str] = &["list", "read", "search", "write", "replace", "build", "test", "diff"];
 const MODEL: &str = "staff-local";
+/// The OpenCode model option that uses the same TTA route as the portal's Code page:
+/// long prompts, long replies and real tool calls, instead of the short `inference` route.
+pub const GATEWAY: &str = "TTA AI";
+
+/// Instructions for OpenCode steps on the TTA AI route.
+const GATEWAY_INSTRUCTIONS: &str = "You are a skilled coding assistant working in the user's local project folder \
+through tools. Start by listing the project. Read a file before changing it. Put a new site or app in its own \
+new folder named after it; never overwrite unrelated files. For a website, build something polished and modern: \
+a clear visual hierarchy, a consistent colour palette and type scale, generous spacing with side padding on every \
+section, a responsive layout that works on phones, hover and focus states, and a hidden skip link that shows on \
+focus. Every class used in the HTML must be styled in the CSS, and every CSS selector must match the HTML. Write \
+complete files. A reply is limited to about 8,000 tokens, so write a very long file in parts with write and \
+append true. version is needed only when changing an existing file (it comes from list or read). After writing a \
+web page, run build to check it loads and fix any problem. Finish with a short summary of what you made and how \
+to open it.";
 const MAX_REQUEST: u64 = 524_288;
 
 #[derive(Clone)]
@@ -197,6 +212,7 @@ fn model_label(model: &str) -> String {
     match model {
         MODEL => "TTA Project · Private Local".into(),
         "Auto" => "TTA Project Auto".into(),
+        GATEWAY => "TTA AI (same as Code)".into(),
         other => format!("TTA Project {other}"),
     }
 }
@@ -212,7 +228,8 @@ fn profile(tools: &BTreeSet<String>, model: &str) -> Value {
             "npm":"@ai-sdk/openai-compatible","name":"TTA Project",
             "options":{"baseURL":"{env:TTA_BUILD_LOOPBACK}/v1","apiKey":"{env:TTA_BUILD_LOCAL_KEY}"},
             "models": {
-                (model): {"name":model_label(model),"tool_call":true,"attachment":false,"limit":{"context":65536,"output":2048}},
+                (model): {"name":model_label(model),"tool_call":true,"attachment":false,
+                    "limit":{"context":if model == GATEWAY { 120_000 } else { 65536 },"output":if model == GATEWAY { 8192 } else { 2048 }}},
                 "Auxiliary": {"name":"Project title","tool_call":false,"attachment":false,"limit":{"context":65536,"output":256}}
             }
         }},
@@ -321,11 +338,12 @@ pub fn launch_project(
     started: impl FnOnce(),
 ) -> Result<(), String> {
     let model = model.unwrap_or(MODEL);
+    let gateway = model == GATEWAY;
     let id = &project.borrow().id;
     let response = device.request("projects", None, None).map_err(|error| error.message)?;
     let project = catalog(response.clone())?.into_iter().find(|project| &project.id == id)
         .ok_or("This account does not have access to that staging project.")?;
-    let route = if model == MODEL { None } else {
+    let route = if model == MODEL || gateway { None } else {
         Some(offered_routes(&response, device.role(), id).into_iter().find(|route| route.alias == model)
             .ok_or("The selected hosted model is unavailable for this project. Keep your private mode or choose a current model.")?)
     };
@@ -341,10 +359,11 @@ pub fn launch_project(
         Some(tempfile::Builder::new().prefix(".guest-").tempdir_in(&home).map_err(|_| "Could not start an isolated shared session.")?)
     };
     let root = if let Some(guest) = &guest { guest.path().to_owned() } else {
-        let profile = python_identity(&[device.role().name(), device.seat(), &project.id, "staging"], Some(route.is_some()));
+        let profile = python_identity(&[device.role().name(), device.seat(), &project.id, "staging"], Some(route.is_some() || gateway));
         // Keep the older private profile interoperable. A hosted opt-in does
         // not open its data directory or pick up previous private history.
-        home.join(if let Some(route) = &route { format!("{profile}-hosted-{}",route.alias) } else { profile })
+        home.join(if let Some(route) = &route { format!("{profile}-hosted-{}",route.alias) }
+            else if gateway { format!("{profile}-hosted-TTA-AI") } else { profile })
     };
     private_dir(&root)?;
     let _lock = exclusive_file(&root.join(".desktop-launch.lock"))?;
@@ -367,7 +386,7 @@ pub fn launch_project(
     let address = server.server_addr().to_ip().ok_or("The loopback bridge is unavailable.")?;
     let secret = random()?;
     let bridge = Bridge { project: &project, identity: device, checkout: Mutex::new(checkout), tools: &tools,
-                          authorization: format!("Bearer {secret}"), host: address.to_string(), route: route.as_ref(),
+                          authorization: format!("Bearer {secret}"), host: address.to_string(), route: route.as_ref(), gateway,
                           seen: Mutex::new(std::collections::BTreeMap::new()),
                           #[cfg(test)] fixture: None };
     let config = tempfile::Builder::new().prefix("bridge-config-").tempdir_in(&root).map_err(|_| "Could not prepare OpenCode.")?;
@@ -466,6 +485,8 @@ struct Bridge<'a> {
     host: String,
     authorization: String,
     route: Option<&'a Route>,
+    /// OpenCode steps go over the TTA AI route (see GATEWAY) instead of `inference`.
+    gateway: bool,
     #[cfg(test)]
     fixture: Option<&'a (dyn Fn(&str) -> Value + Sync)>,
     seen: Mutex<std::collections::BTreeMap<String, Value>>,
@@ -552,7 +573,10 @@ fn scaffold_step(checkout: &Checkout, folder: &str, history: &[Value]) -> Result
 }
 
 impl Bridge<'_> {
-    fn model(&self) -> &str { self.route.map(|route| route.alias.as_str()).unwrap_or(MODEL) }
+    fn model(&self) -> &str {
+        if self.gateway { return GATEWAY; }
+        self.route.map(|route| route.alias.as_str()).unwrap_or(MODEL)
+    }
 
     fn serve(&self, mut request: Request) {
         let hosts: Vec<_> = request.headers().iter().filter(|item| item.field.equiv("Host")).collect();
@@ -642,7 +666,11 @@ impl Bridge<'_> {
                 let content = files.get(name).ok_or_else(|| format!(
                     "{name} does not exist yet. Create it with write (current version {revision})."))?;
                 let offset = parameters["start"].as_u64().unwrap_or(0).min(131_072) as usize;
-                Ok(json!({"version":revision,"path":name,"text":content.chars().skip(offset).take(720).collect::<String>()}))
+                // The TTA AI route has room for whole files; the inference route does not.
+                let size = if self.gateway { 24_000 } else { 720 };
+                let text = content.chars().skip(offset).take(size).collect::<String>();
+                let more = content.chars().count() > offset + size;
+                Ok(json!({"version":revision,"path":name,"text":text,"more_after":more.then_some(offset + size)}))
             }
             "search" => {
                 let term = parameters["query"].as_str().filter(|term| !term.is_empty() && term.len() <= 512)
@@ -708,6 +736,7 @@ impl Bridge<'_> {
             return stop(&title);
         }
         if body["model"] != self.model() { return stop("Choose the approved private project model."); }
+        if self.gateway { return self.complete_gateway(body); }
         let Some(messages) = body["messages"].as_array().filter(|items| items.len() <= 150) else {
             return stop("The local session cannot fit this message history.");
         };
@@ -954,6 +983,141 @@ at most 40 lines of file content. Add the rest in later steps with write and app
 /// Added when the smaller step was cut off too.
 const SMALLEST: &str = "That was still cut off. Write at most 20 lines now.";
 
+impl Bridge<'_> {
+    /// One OpenCode step on the TTA AI route: OpenCode's conversation and tools are passed
+    /// through as a Responses request, and the model's tool calls come back to OpenCode.
+    fn complete_gateway(&self, body: &Value) -> (Value, &'static str) {
+        let stop = |message: &str| (json!({"content":message}), "stop");
+        let Some(messages) = body["messages"].as_array() else { return stop("Enter a project request."); };
+        let last_user = messages.iter().rposition(|message| message["role"] == "user").unwrap_or(0);
+        if messages[last_user + 1..].iter().filter(|message| message["role"] == "tool").count() >= 40 {
+            return stop("This request reached its limit of 40 steps. Saved edits remain on disk. Say \"continue\" to carry on.");
+        }
+        let tools = gateway_tools(body, self.tools);
+        let input = gateway_input(messages);
+        let result = crate::stock_codex::tool_turn(self.identity, &self.project.id, GATEWAY_INSTRUCTIONS, input, tools);
+        if !self.identity.active() { return stop("The Classroom account has signed out."); }
+        let (items, cut) = match result {
+            Ok(value) => value,
+            Err(error) => return stop(&format!("{error} Saved edits remain on disk.")),
+        };
+        gateway_reply(&items, cut, self.tools)
+    }
+}
+
+/// OpenCode's tta_* tools, as Responses function tools.
+fn gateway_tools(body: &Value, granted: &BTreeSet<String>) -> Vec<Value> {
+    body["tools"].as_array().into_iter().flatten().filter_map(|tool| {
+        let name = tool.pointer("/function/name")?.as_str()?;
+        let action = name.strip_prefix("tta_")?;
+        granted.contains(action).then(|| json!({"type":"function","name":name,
+            "description":tool.pointer("/function/description").cloned().unwrap_or(json!("")),
+            "parameters":tool.pointer("/function/parameters").cloned().unwrap_or(json!({"type":"object"}))}))
+    }).collect()
+}
+
+/// OpenCode's chat messages as Responses input items. OpenCode's own system prompt is left
+/// out: the route gets GATEWAY_INSTRUCTIONS instead.
+fn gateway_input(messages: &[Value]) -> Vec<Value> {
+    let mut input = Vec::new();
+    for message in messages {
+        match message["role"].as_str().unwrap_or("") {
+            "user" => if let Some(text) = content(&message["content"]) {
+                input.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]}));
+            },
+            "assistant" => {
+                if let Some(text) = content(&message["content"]).filter(|text| !text.trim().is_empty()) {
+                    input.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}));
+                }
+                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                    input.push(json!({"type":"function_call","call_id":call["id"],
+                        "name":call["function"]["name"],"arguments":call["function"]["arguments"]}));
+                }
+            }
+            "tool" => {
+                let output = content(&message["content"]).unwrap_or_default();
+                input.push(json!({"type":"function_call_output","call_id":message["tool_call_id"],"output":output}));
+            }
+            _ => {}
+        }
+    }
+    // Keep long conversations in bounds: older tool results are shortened, recent ones kept whole.
+    let recent = input.len().saturating_sub(12);
+    for item in input.iter_mut().take(recent) {
+        if item["type"] == "function_call_output" {
+            if let Some(text) = item["output"].as_str().filter(|text| text.len() > 2_000) {
+                let mut end = 2_000;
+                while !text.is_char_boundary(end) { end -= 1; }
+                item["output"] = json!(format!("{}… [shortened]", &text[..end]));
+            }
+        }
+    }
+    input
+}
+
+/// The model's output items as an OpenCode chat completion: tool calls, or a text reply.
+fn gateway_reply(items: &[Value], cut: bool, granted: &BTreeSet<String>) -> (Value, &'static str) {
+    let stop = |message: &str| (json!({"content":message}), "stop");
+    let mut calls = Vec::new();
+    for item in items.iter().filter(|item| item["type"] == "function_call") {
+        let name = item["name"].as_str().unwrap_or("");
+        if !name.strip_prefix("tta_").is_some_and(|action| granted.contains(action)) {
+            return stop("The model proposed a project action outside the current grant.");
+        }
+        let action = &name[4..];
+        let mut args = item["arguments"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(Value::is_object).unwrap_or_else(|| json!({}));
+        normalise_args(action, &mut args);
+        let id = item["call_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+            .unwrap_or_else(|| format!("call_{}", random().unwrap_or_default()));
+        calls.push(json!({"index":calls.len(),"id":id,"type":"function",
+            "function":{"name":name,"arguments":args.to_string()}}));
+    }
+    if !calls.is_empty() { return (json!({"tool_calls":calls}), "tool_calls"); }
+    let text = items.iter().filter(|item| item["type"] == "message")
+        .flat_map(|item| item["content"].as_array().cloned().unwrap_or_default())
+        .filter_map(|part| part["text"].as_str().map(str::to_owned)).collect::<Vec<_>>().join("\n");
+    if text.trim().is_empty() {
+        return stop(if cut { "The answer was cut off at the reply limit. Saved edits remain on disk. Say \"continue\" to carry on." }
+            else { "Done." });
+    }
+    stop(&text)
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+    #[test]
+    fn converts_messages_tools_and_calls() {
+        let granted: BTreeSet<String> = ["list","read","write"].into_iter().map(str::to_owned).collect();
+        let body = json!({"tools":[
+            {"type":"function","function":{"name":"tta_write","description":"Write","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"tta_build","description":"Build","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"bash","description":"Shell","parameters":{"type":"object"}}}]});
+        let tools = gateway_tools(&body, &granted);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "tta_write");
+        let input = gateway_input(&[
+            json!({"role":"system","content":"OpenCode system"}),
+            json!({"role":"user","content":"Build a site"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"tta_list","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call_1","content":"{\"files\":[]}"}),
+        ]);
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "call_1");
+        let (reply, reason) = gateway_reply(&[json!({"type":"function_call","call_id":"call_2","name":"tta_write",
+            "arguments":"{\"path\":\"site/index.html\",\"text\":\"<p>Hi</p>\"}"})], false, &granted);
+        assert_eq!(reason, "tool_calls");
+        let args: Value = serde_json::from_str(reply["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["content"], "<p>Hi</p>");
+        let (_, reason) = gateway_reply(&[json!({"type":"function_call","call_id":"c","name":"tta_build","arguments":"{}"})], false, &granted);
+        assert_eq!(reason, "stop");
+        let (reply, _) = gateway_reply(&[json!({"type":"message","content":[{"type":"output_text","text":"Made it."}]})], false, &granted);
+        assert_eq!(reply["content"], "Made it.");
+    }
+}
+
 fn duplicate_action(history: &[Value], action: &str, args: &Value) -> bool {
     if !matches!(action, "read" | "list" | "search" | "build" | "test" | "diff") { return false; }
     for item in history.iter().rev() {
@@ -1058,7 +1222,7 @@ mod tests {
         let project = Project { id:"fixture-app".into(), permissions: BTreeSet::new() };
         let checkout = Checkout::open(&folder, &device, &project.id).unwrap();
         let bridge = Bridge { project:&project, identity:&device, checkout:Mutex::new(checkout), tools:&tools,
-            authorization:"Bearer fixture".into(), host:"127.0.0.1:1".into(), route:None,
+            authorization:"Bearer fixture".into(), host:"127.0.0.1:1".into(), route:None, gateway:false,
             seen:Mutex::new(std::collections::BTreeMap::new()), fixture:None };
         crate::identity::sign_out(&device).unwrap();
         let (reply,_) = bridge.complete(&json!({"model":MODEL,"messages":[{"role":"user","content":"Edit the project."}]}));
@@ -1089,7 +1253,7 @@ mod tests {
                    "model":MODEL,"cost_upper_usd":"0"})
         };
         let bridge = Bridge { project:&project, identity:&device, checkout:Mutex::new(checkout), tools:&tools,
-            authorization:"Bearer fixture".into(), host:"127.0.0.1:1".into(), route:None,
+            authorization:"Bearer fixture".into(), host:"127.0.0.1:1".into(), route:None, gateway:false,
             seen:Mutex::new(std::collections::BTreeMap::new()), fixture:Some(&fixture) };
         thread::scope(|scope| {
             let operation = scope.spawn(|| bridge.complete(&json!({
@@ -1235,7 +1399,7 @@ mod tests {
                        "cost_upper_usd":"0","finish_reason":reason})
             };
             let bridge = Bridge { project:&project,identity:&identity,checkout:Mutex::new(checkout),tools:&tools,
-                authorization:format!("Bearer {secret}"),host:address.to_string(),route:None,
+                authorization:format!("Bearer {secret}"),host:address.to_string(),route:None, gateway:false,
                 seen:Mutex::new(std::collections::BTreeMap::new()),fixture:Some(&fixture) };
             let config = profile_root.join("test-config.json");
             atomic(&config,&profile(&tools,MODEL).to_string()).unwrap();

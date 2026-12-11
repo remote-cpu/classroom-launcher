@@ -1170,8 +1170,7 @@ impl Window {
             for alias in &self.hosted_models {
                 SendMessageW(combo, 0x0143, 0, wide(alias).as_ptr() as isize);
             }
-            // Auto lets the TTA gateway choose the best approved model for each request.
-            let auto = self.hosted_models.iter().position(|alias| alias == "Auto").map_or(0, |index| index + 1);
+            let auto = self.hosted_models.iter().position(|alias| alias == coding::GATEWAY).map_or(0, |index| index + 1);
             SendMessageW(combo, 0x014e, auto, 0);
         }
     }
@@ -1495,8 +1494,8 @@ Publisher
             }
             model = Some(alias.clone());
         }
-        // Consent applies only to this launch; the list goes back to the default (Auto when offered).
-        let auto = self.hosted_models.iter().position(|alias| alias == "Auto").map_or(0, |index| index + 1);
+        // Consent applies only to this launch; the list goes back to the default (TTA AI).
+        let auto = self.hosted_models.iter().position(|alias| alias == coding::GATEWAY).map_or(0, |index| index + 1);
         unsafe {
             SendMessageW(ctrl(hwnd, ID_MODEL), 0x014e, auto, 0);
         }
@@ -1799,7 +1798,7 @@ Publisher
                 "model": self.ask.model, "files": self.ask.files.iter().map(|(name, text)| serde_json::json!({"name": name, "size": text.len()})).collect::<Vec<_>>(),
             })) } else { None },
             "chatModels": if approved && self.model_project.is_some() && self.model_project == selected.as_ref().map(|project| project.id.clone()) {
-                self.hosted_models.iter().map(|alias| serde_json::json!({"alias": alias, "label": crate::hosted_chat::label(alias)})).collect::<Vec<_>>() } else { Vec::new() },
+                self.hosted_models.iter().filter(|alias| alias.as_str() != coding::GATEWAY).map(|alias| serde_json::json!({"alias": alias, "label": crate::hosted_chat::label(alias)})).collect::<Vec<_>>() } else { Vec::new() },
             "changes": if approved { serde_json::json!({"files": self.code_changes,
                 "canUndo": self.code_snapshot.as_ref().is_some_and(|snapshot| snapshot.can_undo())}) } else { serde_json::json!(null) },
             "attached": {"files": self.code_attached, "counter": self.attach_counter},
@@ -1907,7 +1906,7 @@ Publisher
                 ChatClear if !self.ask.running => self.ask = AskChat { turn: self.ask.turn + 1, consented: self.ask.consented,
                     model: self.ask.model.clone(), ..AskChat::default() },
                 ChatModel(alias) => {
-                    self.ask.model = (!alias.is_empty() && self.hosted_models.contains(&alias)).then_some(alias);
+                    self.ask.model = (!alias.is_empty() && alias != coding::GATEWAY && self.hosted_models.contains(&alias)).then_some(alias);
                     let name = self.ask.model.as_deref().map_or_else(|| "the default TTA model".to_owned(), crate::hosted_chat::label);
                     self.status(hwnd, &format!("Chat now uses {name}."));
                 }
@@ -2380,10 +2379,12 @@ Publisher
                     self.loading_models = false;
                     if self.model_project.as_deref() == Some(id.as_str()) {
                         match result {
-                            Ok(aliases)=>{
-                                let info=if aliases.is_empty() {"Private local Qwen is available for this workspace."}
-                                    else if aliases.iter().any(|alias| alias == "Auto") {"Auto is selected: TTA picks the best approved model for each request."}
-                                    else {"Private local Qwen is selected. Approved hosted models are optional."};
+                            Ok(mut aliases)=>{
+                                // TTA AI (the Code page's route) is first and the default: it builds far
+                                // better than the short inference route behind the other hosted options.
+                                aliases.retain(|alias| alias != coding::GATEWAY);
+                                aliases.insert(0, coding::GATEWAY.to_owned());
+                                let info="TTA AI is selected: the same AI as the Code page, on the school allowance.";
                                 self.set_models(hwnd,aliases);
                                 self.status(hwnd,info);
                             }
