@@ -666,7 +666,8 @@
   let lastChat = "";
   function renderChat(force) {
     const codex = state.codex;
-    const key = JSON.stringify([codex?.output, codex?.running, codex?.preparing, state.selectedProject]);
+    const key = JSON.stringify([codex?.output, codex?.running, codex?.preparing, state.selectedProject,
+      state.editorOpen, state.controls?.["coding-prompt"], readiness().all]);
     byId("code-project").textContent = projectLabel(state.selectedProject);
     byId("code-folder").textContent = (codex?.folder || state.folder || "Choose a folder to start").replace(/^\\\\\?\\/, "");
     renderOwnKeys();
