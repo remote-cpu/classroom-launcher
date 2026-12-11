@@ -242,7 +242,9 @@
       byId("consent-text").textContent = state.selectedModel === "Auto"
         ? "Auto lets TTA choose the best approved AI model for each request. Your prompts and selected tool output go to that model through the TTA gateway."
         : "Your prompts and selected tool output go to " + state.selectedModel + " through the TTA gateway.";
-      byId("consent-points").replaceChildren(...["This applies to this OpenCode session only.", "Requests count toward your project’s AI allowance.", "Choose “Private local Qwen” to keep everything on the private model."].map(point => element("li", point)));
+      const points = ["This applies to this OpenCode session only.", "Requests count toward your project’s AI allowance."];
+      if ((state.models || []).includes("Private local Qwen")) points.push("Choose “Private local Qwen” to keep everything on the private model.");
+      byId("consent-points").replaceChildren(...points.map(point => element("li", point)));
       consentAction = then;
       consentReturn = document.activeElement;
       byId("consent").hidden = false;
@@ -278,7 +280,7 @@
     clearTimeout(toastTimer);
     if (!text) { node.hidden = true; return; }
     byId("toast-text").textContent = text;
-    const problem = NOTICE_PROBLEM.test(text);
+    const problem = NOTICE_PROBLEM.test(text) && !/^(Stopped\.|You stopped)/.test(text);
     node.classList.toggle("problem", problem);
     node.setAttribute("role", problem ? "alert" : "status");
     node.hidden = false;
@@ -993,6 +995,14 @@
       selected = app;
       renderApps();
       if (matchMedia("(max-width: 860px)").matches) byId("details").focus();
+    } else if (appAction === "open" && appId === "opencode") {
+      // Opened from here, OpenCode would start on its own free model. Send people to the
+      // TTA-connected launch instead.
+      show("code");
+      const more = byId("code-more");
+      if (more) { more.open = true; more.scrollIntoView({ behavior: "smooth", block: "start" }); }
+      byId("model")?.focus();
+      toast("Choose a model, then click Open OpenCode to use OpenCode on your TTA account.");
     } else if (appAction && appId) {
       send("app", { id: appId, action: appAction });
     }
@@ -1183,6 +1193,8 @@
     if (!state?.controls?.["chat-prompt"]) { show("chat"); byId("chat-prompt").value = prompt; return; }
     field.value = "";
     show("chat");
+    // A question from Home starts its own chat instead of joining the one left open.
+    if ((state?.chat?.messages || []).length && !state.chat.running) send("chat-clear");
     byId("chat-prompt").value = prompt;
     sendChat(prompt);
   });

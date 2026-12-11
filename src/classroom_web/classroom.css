@@ -628,3 +628,6 @@ details.more select { max-width: 320px; }
 #code > .code-head, #code > details.more, #code > .changes { flex-shrink: 0; }
 #code .chat { min-height: 300px; }
 .model-pick select { max-width: 340px; }
+
+/* 0.1.27: notices sit at the top right, under the header, so they never cover buttons */
+.toast { left: auto; right: 18px; bottom: auto; top: 76px; transform: none; max-width: min(460px, calc(100vw - 36px)); }

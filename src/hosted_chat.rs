@@ -21,13 +21,31 @@ pub fn label(alias: &str) -> String {
     }
 }
 
+/// What the model should say when asked which model it is. Models often name the wrong
+/// maker, or copy an earlier answer in the conversation that came from another model.
+fn identity(alias: &str) -> String {
+    let maker = match alias {
+        "astra-6.2" | "sol-6.2" => "OpenAI",
+        "opus-5.5" => "Anthropic",
+        "qwen-plus" => "Alibaba (Qwen)",
+        alias if alias.starts_with("deepseek") => "DeepSeek",
+        _ => "",
+    };
+    if maker.is_empty() {
+        "If asked which AI model you are, say that TTA picks a suitable model for each question.".into()
+    } else {
+        format!("You are running as {}, made by {maker}. If asked which model or company you are, say exactly that; \
+                 earlier answers in this conversation may have come from a different model.", label(alias))
+    }
+}
+
 /// The prompt sent to the hosted model: instructions, context, as much recent history as
 /// fits, and the question. The oldest history is left out first.
-pub fn prompt(history: &[(bool, String)], question: &str, context: &str) -> String {
+pub fn prompt(alias: &str, history: &[(bool, String)], question: &str, context: &str) -> String {
     let head = format!(
         "You are TTA AI, a helpful assistant for The Tech Academy, a coding school. Answer the user's \
-         latest message clearly, in Markdown, in plain text (not JSON). You cannot browse the web.\n\n\
-         [Context]\n{context}\n\n"
+         latest message clearly, in Markdown, in plain text (not JSON). You cannot browse the web. {}\n\n\
+         [Context]\n{context}\n\n", identity(alias)
     );
     let tail = format!("User: {question}\nAssistant:");
     let room = PROMPT_LIMIT.saturating_sub(head.chars().count() + tail.chars().count() + 40);
@@ -64,7 +82,7 @@ pub fn ask(device: &NativeDevice, project: &str, alias: &str, history: &[(bool, 
         return Err(format!("{} through TTA takes questions up to {QUESTION_LIMIT} characters. Shorten it, or choose the default model.", label(alias)));
     }
     let payload = serde_json::json!({"project": project, "environment": "staging", "model": alias,
-        "prompt": prompt(history, question, context)});
+        "prompt": prompt(alias, history, question, context)});
     let submission = format!("project-chat-{}", std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     match device.request("inference", Some(payload), Some(&submission)) {
@@ -92,7 +110,8 @@ mod tests {
     #[test]
     fn fits_history_into_the_route_limit_and_reads_wrapped_replies() {
         let history: Vec<(bool, String)> = (0..40).map(|n| (n % 2 == 0, format!("message {n} {}", "x".repeat(300)))).collect();
-        let text = prompt(&history, "What is a loop?", "Now: test");
+        let text = prompt("deepseek-v4-pro", &history, "What is a loop?", "Now: test");
+        assert!(text.contains("made by DeepSeek"));
         assert!(text.chars().count() <= PROMPT_LIMIT);
         assert!(text.ends_with("User: What is a loop?\nAssistant:"));
         assert!(text.contains("message 39"), "the newest history is kept");

@@ -93,6 +93,18 @@ pub fn stop_code() {
     STOP_CODE.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Counts Chat Stop clicks; a Chat question that sees the count change stops resending.
+static CHAT_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Asks the running Chat question to stop resending.
+pub fn stop_chat() {
+    CHAT_STOPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+fn chat_stops() -> u64 {
+    CHAT_STOPS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Where Code keeps its conversations: one folder for remembered (private PC) accounts,
 /// another for shared-PC sessions, which is deleted when that session signs out.
 fn profiles_root(root: &Path, remembered: bool) -> PathBuf {
@@ -1137,19 +1149,33 @@ mod platform {
         gateway.verify_catalog()?;
         // The gateway treats a word-for-word repeat as a request it already admitted (409),
         // even with a new Idempotency-Key, so the request identifier is also part of the body.
-        let submission = chat_submission()?;
-        let body = chat_body(route, history, prompt, &submission, context);
-        if body.len() > LIMIT {
-            return Err("This conversation is too long. Start a new chat.".into());
-        }
-        // Each question is its own submission. Without a fresh key the gateway treats a
-        // repeated question (such as a first "Hello") as one it already admitted.
-        let response = send(
-            gateway.request("POST", "responses")?
-                .set("Accept", "text/event-stream")
-                .set("Idempotency-Key", &submission),
-            Some(body.as_bytes()),
-        )?;
+        // A question the user stopped keeps running on the gateway for a while, and the
+        // gateway refuses the same question again (409 "already admitted") until it ends.
+        // So a 409 waits and resends with a fresh identifier, for up to about 45 seconds.
+        let mut attempt = 0u32;
+        let stops = super::chat_stops();
+        let response = loop {
+            let submission = chat_submission()?;
+            let body = chat_body(route, history, prompt, &submission, context);
+            if body.len() > LIMIT {
+                return Err("This conversation is too long. Start a new chat.".into());
+            }
+            // Each question is its own submission. Without a fresh key the gateway treats a
+            // repeated question (such as a first "Hello") as one it already admitted.
+            let response = send(
+                gateway.request("POST", "responses")?
+                    .set("Accept", "text/event-stream")
+                    .set("Idempotency-Key", &submission),
+                Some(body.as_bytes()),
+            )?;
+            if response.status() == 409 && attempt < 9 && super::chat_stops() == stops {
+                attempt += 1;
+                crate::diagnostics::log(&format!("Chat request refused as a repeat (409); waiting to resend, attempt {attempt}"));
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
+            break response;
+        };
         let status = response.status();
         gateway.status.store(status, std::sync::atomic::Ordering::Relaxed);
         let stream = response.header("Content-Type").is_some_and(|kind| kind.starts_with("text/event-stream"));

@@ -1915,8 +1915,9 @@ Publisher
                     // Later events for this turn are ignored; what arrived so far is kept.
                     self.ask.turn += 1;
                     self.ask.running = false;
+                    crate::stock_codex::stop_chat();
                     let answer = std::mem::take(&mut self.ask.partial);
-                    self.ask.messages.push((false, if answer.trim().is_empty() { "\u{26a0} You stopped this answer.".into() }
+                    self.ask.messages.push((false, if answer.trim().is_empty() { "*(You stopped this answer. Click Retry to ask again.)*".into() }
                         else { format!("{answer}\n\n*(Stopped.)*") }));
                     self.save_chat(hwnd);
                 }
@@ -2298,6 +2299,13 @@ Publisher
                                 chat.session = Some(session);
                                 chat.sent_prompt.clear();
                                 self.status(hwnd, "Codex finished. Project files remain in your local folder.");
+                            }
+                            Err(error) if error.starts_with("You stopped the assistant") => {
+                                let error = if self.code_changes.is_empty() { "You stopped the assistant. No files were changed.".to_owned() } else { error };
+                                crate::onboarding_ui::append(&mut chat.output, &error);
+                                chat.restore_prompt = Some(std::mem::take(&mut chat.sent_prompt));
+                                if let Some(prompt) = &chat.restore_prompt { label(hwnd, ID_CODEX_PROMPT, prompt); }
+                                self.status(hwnd, "Stopped.");
                             }
                             Err(error) => {
                                 crate::onboarding_ui::append(&mut chat.output, &error);
