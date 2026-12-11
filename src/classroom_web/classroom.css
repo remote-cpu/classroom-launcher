@@ -622,3 +622,9 @@ details.more select { max-width: 320px; }
 @media (prefers-reduced-motion: reduce) { .update-pill { animation: none; } }
 :root[data-view="simple"] .turn-tools .ghost-button[data-edit-last] { display: none; }
 .file-chip.sent { display: flex; width: fit-content; margin-top: 6px; background: #ffffff22; }
+
+/* 0.1.26: keep "More options" in view: the web-page list scrolls on its own after two rows */
+.page-list { max-height: 96px; overflow-y: auto; padding-right: 4px; }
+#code > .code-head, #code > details.more, #code > .changes { flex-shrink: 0; }
+#code .chat { min-height: 300px; }
+.model-pick select { max-width: 340px; }

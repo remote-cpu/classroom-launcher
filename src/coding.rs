@@ -114,6 +114,16 @@ fn current_project(device: &NativeDevice, id: &str) -> Result<Project, String> {
         .ok_or_else(|| "This account does not have access to that staging project.".into())
 }
 
+/// A folder path without Windows' internal `\\?\` prefix, which canonicalize adds.
+pub fn plain_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") { return PathBuf::from(format!(r"\\{rest}")); }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 pub fn remembered_folder(device: &NativeDevice, id: &str) -> Result<Option<PathBuf>, String> {
     if !device.remembered() { return Ok(None); }
     let root = storage_root()?;
@@ -124,7 +134,7 @@ pub fn remembered_folder(device: &NativeDevice, id: &str) -> Result<Option<PathB
         }
         let value: String = serde_json::from_slice(&fs::read(path).map_err(|_| "Could not read the remembered local folder.")?)
             .map_err(|_| "The remembered local folder is invalid.")?;
-        let folder = PathBuf::from(value);
+        let folder = plain_path(PathBuf::from(value));
         if folder.is_absolute() && folder.is_dir() { return Ok(Some(folder)); }
     }
     Ok(None)
@@ -345,7 +355,7 @@ pub fn launch_project(
     desktop_settings(&root)?;
     if device.remembered() {
         atomic(&folder_path(&home, device, &project.id),
-               &serde_json::to_string(&selected).map_err(|_| "The selected project path is invalid.")?)?;
+               &serde_json::to_string(&plain_path(selected.clone())).map_err(|_| "The selected project path is invalid.")?)?;
     }
 
     let tools: BTreeSet<_> = ACTIONS.iter().filter(|&&action| {
@@ -910,6 +920,19 @@ fn describe(action: &str) -> Value {
     };
     json!({"name":action,"description":description,"inputSchema":{"type":"object","properties":properties,
         "required":required,"additionalProperties":false}})
+}
+
+#[cfg(test)]
+mod plain_path_tests {
+    use super::plain_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn removes_the_windows_internal_prefix() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\W:\TTA\Work")), PathBuf::from(r"W:\TTA\Work"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\server\share\x")), PathBuf::from(r"\\server\share\x"));
+        assert_eq!(plain_path(PathBuf::from(r"C:\Work")), PathBuf::from(r"C:\Work"));
+    }
 }
 
 #[cfg(test)]

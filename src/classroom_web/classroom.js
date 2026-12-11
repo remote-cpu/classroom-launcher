@@ -666,7 +666,7 @@
     const codex = state.codex;
     const key = JSON.stringify([codex?.output, codex?.running, codex?.preparing, state.selectedProject]);
     byId("code-project").textContent = projectLabel(state.selectedProject);
-    byId("code-folder").textContent = codex?.folder || state.folder || "Choose a folder to start";
+    byId("code-folder").textContent = (codex?.folder || state.folder || "Choose a folder to start").replace(/^\\\\\?\\/, "");
     renderOwnKeys();
     renderProjects();
     renderAllowance();
@@ -1197,3 +1197,11 @@
   for (const button of document.querySelectorAll("[data-command]")) button.disabled = true;
   send("ready");
 })();
+
+document.addEventListener("click", event => {
+  if (!event.isTrusted || !event.target.closest || !event.target.closest("#code-more-open")) return;
+  const more = document.getElementById("code-more");
+  if (!more) return;
+  more.open = true;
+  more.scrollIntoView({ behavior: "smooth", block: "start" });
+});
