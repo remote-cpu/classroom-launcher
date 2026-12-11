@@ -235,7 +235,8 @@
   let consentAction = null;
   let consentReturn = null;
   function askConsent(kind, then) {
-    const model = state?.hostedModel ? "hosted Claude" : "TTA Auto";
+    const chatPick = (state?.chatModels || []).find(item => item.alias === state?.chat?.model);
+    const model = kind === "chat" && chatPick ? chatPick.label : state?.hostedModel ? "hosted Claude" : "TTA Auto";
     if (kind === "hosted") {
       byId("consent-title").textContent = "Open OpenCode with " + state.selectedModel;
       byId("consent-text").textContent = state.selectedModel === "Auto"
