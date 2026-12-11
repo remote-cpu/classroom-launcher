@@ -1255,6 +1255,8 @@ mod platform {
             if body.len() > 400_000 {
                 return Err("This OpenCode conversation is too long. Start a new session in OpenCode.".into());
             }
+            crate::diagnostics::log(&format!("OpenCode step -> POST responses via {route:?}: {}",
+                crate::diagnostics::describe_request(body.as_bytes())));
             let response = send(
                 gateway.request("POST", "responses")?
                     .set("Accept", "text/event-stream")

@@ -1010,9 +1010,16 @@ fn gateway_tools(body: &Value, granted: &BTreeSet<String>) -> Vec<Value> {
     body["tools"].as_array().into_iter().flatten().filter_map(|tool| {
         let name = tool.pointer("/function/name")?.as_str()?;
         let action = name.strip_prefix("tta_")?;
-        granted.contains(action).then(|| json!({"type":"function","name":name,
-            "description":tool.pointer("/function/description").cloned().unwrap_or(json!("")),
-            "parameters":tool.pointer("/function/parameters").cloned().unwrap_or(json!({"type":"object"}))}))
+        // Only the plain parts of the schema, in the shape Codex sends: providers behind the
+        // gateway can refuse extra keywords such as "$schema".
+        let schema = tool.pointer("/function/parameters").cloned().unwrap_or(json!({}));
+        let parameters = json!({"type":"object",
+            "properties":schema["properties"].as_object().cloned().unwrap_or_default(),
+            "required":schema["required"].as_array().cloned().unwrap_or_default(),
+            "additionalProperties":false});
+        granted.contains(action).then(|| json!({"type":"function","name":name,"strict":false,
+            "description":tool.pointer("/function/description").and_then(Value::as_str).unwrap_or(""),
+            "parameters":parameters}))
     }).collect()
 }
 
